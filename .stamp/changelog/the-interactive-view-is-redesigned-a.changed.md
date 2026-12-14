@@ -1,1 +1,0 @@
-The interactive view is redesigned: a header with filter tabs (tab or 1-5) and the strategy (s), one section per compose file instead of a folder tree, a coloured level badge on every row, and a details panel listing every version the image can move to

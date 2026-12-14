@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.15.0 - 2026-12-14
+
+### Changed
+
+- Breaking: a no longer selects everything. It opens a review of every change as a diff before anything is written (enter writes, esc goes back). space ticks a row, or a whole file on its header
+- Breaking: left/right on a row switch it between its patch, minor and major release, enter opens the details panel, and s replaces t for the strategy
+- The interactive view is redesigned: a header with filter tabs (tab or 1-5) and the strategy (s), one section per compose file instead of a folder tree, a coloured level badge on every row, and a details panel listing every version the image can move to
+
+### Removed
+
+- Breaking: the top bar and the keys A, f, n, t, u, m, z, C, E, +, -, ctrl+a and ctrl+n are gone. tab now switches the filter tab, and ? shows every key on one short panel
+
 ## 0.14.2 - 2026-11-20
 
 ### Security
