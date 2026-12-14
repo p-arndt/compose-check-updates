@@ -110,16 +110,6 @@ func foldAll(m Model, folded bool) Model {
 	return m
 }
 
-// onHeader puts the cursor on the header of the file it is in.
-func onHeader(t *testing.T, m Model) Model {
-	t.Helper()
-	i := m.headerIndex(m.cursorNode())
-	require.GreaterOrEqual(t, i, 0, "no header to put the cursor on")
-	m.cursor = i
-	m.syncScroll()
-	return m
-}
-
 // hintText is a hint set as the footer words it: "space tick", "←→ version".
 func hintText(bs []key.Binding) []string {
 	out := make([]string, 0, len(bs))

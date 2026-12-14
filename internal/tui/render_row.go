@@ -37,10 +37,10 @@ const (
 	rowSvcNarrW = 10 // narrow terminals: keep some room for the image
 	rowImgW     = 18
 	rowMinImgW  = 6
-	rowLevelW   = 6  // fits "digest", the longest level word
+	rowLevelW   = 6             // fits "digest", the longest level word
 	rowBadgeW   = rowLevelW + 2 // the level chip: a space each side of the word
-	rowDeltaW   = 20 // a typical "v2.11.14 → v3.1.7"; longer deltas shrink
-	rowTextW    = 40 // unreadable / no-target / error texts may be wider
+	rowDeltaW   = 20            // a typical "v2.11.14 → v3.1.7"; longer deltas shrink
+	rowTextW    = 40            // unreadable / no-target / error texts may be wider
 	// rowRoomyW is the width from which columns are set two spaces apart. One
 	// space is all a narrow list can afford; two is what lets the eye run down
 	// a column instead of along a row.
