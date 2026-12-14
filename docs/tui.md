@@ -4,49 +4,46 @@
 
 ![The ccu TUI with the detail column open](../assets/tui-details.png)
 
-Updates grouped per Compose file, streaming in as registries answer.
-**Arrows move; `space`/`enter` act on whatever has the focus.** `tab` reaches the
-detail column on an image and the settings bar anywhere else. The detail column
-also shows how long the target release has been out (`3d ago`). `A` applies, `?`
-shows every key.
+Updates grouped per Compose file, streaming in as registries answer. The cursor
+starts on the first image, and the footer always names what the keys do on the
+line it is on — the whole tool is the arrows, `space`, `enter` and `a`:
 
 ```
- show ‹ all ›   target ‹ major ›   [ issues 1 ]   [ apply 2 ]
+space tick  ←→ version  enter details  a apply  ? help
 ```
 
 You decide per row which version gets written, so a major bump never sneaks in.
-Afterwards `ccu` offers to `docker compose up -d` the affected files.
+`a` writes nothing by itself: it opens a review of every ticked change, and
+`enter` there is what writes. Afterwards `ccu` offers to `docker compose up -d`
+the affected files.
 
 ## All keys
 
 | Key | Action |
 | --- | ------ |
-| `↑`/`↓` or `k`/`j` | Move the cursor. At the top of the list, `↑` carries on into the bar; on the bar, `↓` comes back |
-| `pgup`/`pgdn` | Page up / down (`home`/`end` for first / last) |
-| `←`/`h`, `→`/`l` | On a header: collapse / expand. On an image: open the details. In the details column: previous / next option. On the bar: previous / next stop |
-| `space` / `enter` | Act on what has the focus: select the row, step a setting, press a button |
-| `-` | Step the focused setting backwards |
-| `z` | Fold/unfold the node under the cursor |
-| `C` / `E` | Collapse all / expand all |
-| `a` / `n` | Select / deselect everything under the cursor |
-| `ctrl+a` / `ctrl+n` | Select / deselect the whole list |
-| `f` | Cycle the display filter (which rows are shown) |
-| `t` | Cycle the target level for **all** rows |
+| `↑` `↓` (or `k` `j`) | Move |
+| `space` | Tick the row. On a file header: tick / untick everything in that file |
+| `←` `→` (or `h` `l`) | On a row: the smaller / newer version. On a file header: fold / unfold |
+| `enter` | On a row: open its details. On a file header: fold / unfold |
+| `tab` / `shift+tab` | Next / previous filter tab |
+| `1`–`5` | Jump to a tab: All, Major, Minor, Patch, Digest |
+| `s` | Cycle the strategy for **all** rows: safe, minor, latest |
+| `a` | Review & apply the ticked rows (`enter` writes, `esc` goes back, `space` unticks) |
 | `p` | List or hide the floating tags |
-| `tab` | On an image: the details column (`tab` or `esc` returns). Otherwise: the top bar |
-| `shift+tab` | Step back along the bar |
-| `m` | The top bar, from anywhere; again for the next stop |
-| `i` | Show the issues logged during the scan |
 | `r` | Read the release notes between the current and the target tag (`esc`/`q`/`r` closes) |
-| `A` | Apply the **selected** updates |
-| `u` | Apply **only the highlighted row** |
-| `y` / `n` | Answer the restart prompt |
+| `i` | Show the issues logged during the scan (offered only when there are any) |
+| `?` | Help |
 | `esc` | Back out of whatever has the keyboard (never quits) |
-| `?` / `q` | Help / quit |
+| `q` | Quit |
+
+`pgup` `pgdn` `home` `end` jump through the list. After writing, `y` / `n`
+answers the restart question.
+
+In the details column (after `enter`): `↑` `↓` move between the fields, `←` `→`
+change the focused one, `esc` returns to the list.
 
 On a terminal too narrow for two columns the detail column moves *below* the
-list rather than disappearing — the per-image target and cap have no keys of
-their own.
+list rather than disappearing — the cap has no key of its own.
 
 Where the image says where it is built from and that repository lives on GitHub
 or GitLab, `r` shows the release notes of every release between the tag you run
@@ -57,20 +54,19 @@ the releases list when the column is too narrow. Unauthenticated GitHub allows
 GitLab) to lift that. Notes are cached with the registry answers for at least
 an hour, and `--refresh` fetches them again.
 
-## Filter vs. target — which version actually gets written
+## Tabs vs. strategy — which version actually gets written
 
-`show` decides which rows are _visible_; `target` decides which version gets
-_written_. Both sit on the top bar, both have a key (`f` and `t`); the row's own
-target lives in the detail column. The target defaults to `major`, so out of the
-box you are offered the highest available version. At `minor`, an image on
-`traefik:v2.9.3` with `3.7.8` available re-points to the latest `2.11.x`; at
-`patch`, to `2.9.4`.
+The tabs (`tab`, or `1`–`5`) decide which rows are _visible_; the strategy (`s`) decides
+which version gets _written_, and `←` `→` on a row override it for that image.
+The strategy starts at `latest`, so out of the box you are offered the highest
+available version. At `minor`, an image on `traefik:v2.9.3` with `3.7.8`
+available re-points to the latest `2.11.x`; at `safe`, to `2.9.4`.
 
-The sidebar only offers levels an image actually has — `(+2)` after a version
-means two other levels exist. A row with nothing at the current target shows as
-`[-] … no patch update` and cannot be applied.
+Only levels an image actually has are offered — `‹+2›` after a version means two
+other levels exist. A row with nothing at the current strategy shows as
+`no patch update` and cannot be ticked.
 
-An image whose tags ccu could read nothing from shows as `[!] … unreadable · …`
+An image whose tags ccu could read nothing from shows as `! … unreadable · …`
 and is never applied. On that row the sidebar grows a **versioning** field:
 stepping it to `loose` saves the scheme to your config and re-checks that image
 straight away — a repository ccu could not read is fixed where the problem is

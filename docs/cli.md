@@ -5,7 +5,7 @@
 ## Commands
 
 `cd` into the directory holding your stacks and run `ccu`. Everything below it is
-scanned recursively. Nothing is written unless you ask — `A` in the TUI, `-u` for
+scanned recursively. Nothing is written unless you ask — `a` in the TUI, `-u` for
 `check` — and every modified file gets a `.ccu` backup beside it.
 
 | Command | What it does |

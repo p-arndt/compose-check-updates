@@ -72,14 +72,14 @@ the binary in place.
 `cd` into the directory holding your stacks:
 
 ```bash
-ccu              # open the TUI: pick rows, press A to apply
+ccu              # open the TUI: tick rows, press a to apply
 ccu check        # print what's outdated (patch updates by default)
 ccu check -f     # … at every level
 ccu check -f -u  # … and write the new tags
 ```
 
-In the TUI, `space` selects a row, `→` opens its details to change the target
-level, and `A` writes everything selected. Afterwards `ccu` offers to
+In the TUI, `space` ticks a row, `←` `→` pick which version it gets, and `a`
+reviews and writes everything ticked. Afterwards `ccu` offers to
 `docker compose up -d` the affected stacks — it never restarts anything on its
 own. [All keys →](docs/tui.md)
 
