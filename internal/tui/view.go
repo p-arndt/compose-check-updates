@@ -9,8 +9,8 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-// topChrome is the fixed block above the pane: title, status, the bar and a
-// blank line. The bar lives here because it must never scroll or change height —
+// topChrome is the fixed block above the pane: the title line, the filter tabs,
+// their rule and a blank line (see headerLines). It must never change height —
 // listHeight is derived from this number.
 const topChrome = 4
 
@@ -29,10 +29,10 @@ func (m Model) View() string {
 	}
 
 	top := make([]string, 0, topChrome+m.listHeight())
-	top = append(top, m.theme.Title(m.width), m.statusLine(), m.barLine(m.width), "")
+	top = append(top, m.headerLines()...)
 	top = append(top, strings.Split(m.paneView(), "\n")...)
 
-	return strings.Join(m.frame(top, m.bottomBlock()), "\n")
+	return strings.Join(m.frame(top, m.footerLines()), "\n")
 }
 
 // frame forces the rendered frame to exactly viewHeight lines, padding the gap
@@ -67,18 +67,9 @@ func (m Model) frame(top, bottom []string) []string {
 	return out
 }
 
-// bottomBlock is the chrome pinned to the last rows: a blank separator and the
-// key hints. The filter and target are named by the bar at the top instead, so
-// no row of list is spent saying it twice.
-func (m Model) bottomBlock() []string {
-	// The hint line is unconditional: keys nobody can see are keys nobody uses.
-	// `?` opens the full listing as a dialog rather than growing the footer.
-	return []string{"", m.theme.Help(m.hintBindings(), m.width)}
-}
-
-// bottomHeight is len(bottomBlock()) without rendering the hint line, which
-// listHeight asks for several times per frame and on every scroll.
-func (m Model) bottomHeight() int { return 2 } // the separator and the hint line
+// bottomHeight is len(footerLines()) without rendering them, which listHeight
+// asks for several times per frame and on every scroll.
+func (m Model) bottomHeight() int { return 2 } // the rule and the state/hint line
 
 // paneView is the middle of the frame: the list, and beside it the sidebar for
 // whatever the cursor is on. The issues pane takes the whole width, being a
@@ -88,6 +79,9 @@ func (m Model) paneView() string {
 	// anything, and a half-overwritten list reads worse than a replaced one.
 	if m.showHelp {
 		return m.helpDialog()
+	}
+	if m.phase == phaseReview {
+		return m.reviewView(clampWidth(m.width), m.fullPaneHeight())
 	}
 	if m.showIssues {
 		return m.issuesView()
@@ -113,9 +107,9 @@ func (m Model) paneView() string {
 		return m.listView()
 	}
 
-	// listHeight already discounts the border rows, so the boxes get them back
-	// here: what the list can show plus the two lines its frame occupies.
-	h := m.listHeight() + 2
+	// The list is not framed, so it runs the full height of the pane; only the
+	// panel beside it spends two of those rows on its border.
+	h := m.listHeight()
 	left := strings.Split(m.listView(), "\n")
 
 	return m.joinColumns(left, m.sidebarLines(side-boxChrome, h-2), m.listWidth(), h)
@@ -128,74 +122,97 @@ func (m Model) listWidth() int {
 	if side == 0 {
 		return clampWidth(m.width)
 	}
-	return clampWidth(m.width) - side - sidebarGutter - boxChrome
+	return clampWidth(m.width) - side - sidebarGutter - 1
 }
 
-// hintBindings is the footer's key set for the current phase, so it never
-// advertises keys that phase throws away.
+// hintBindings is the footer's key set for whatever currently has the keyboard,
+// so it never advertises a key that would be thrown away.
 func (m Model) hintBindings() []key.Binding {
+	hints, _ := m.hintSet()
+	return hints
+}
+
+// hintSet is hintBindings plus the order the hints give way in on a footer too
+// narrow for all of them: indices into the set, first to go first. Only the
+// list has an opinion; every other set is short and loses its tail.
+func (m Model) hintSet() (hints []key.Binding, drop []int) {
+	fromTheEnd := func(hints []key.Binding) ([]key.Binding, []int) {
+		drop := make([]int, 0, len(hints))
+		for i := len(hints) - 1; i >= 0; i-- {
+			drop = append(drop, i)
+		}
+		return hints, drop
+	}
+
 	if m.showHelp {
-		return m.keys.HelpHints()
+		return fromTheEnd(m.keys.HelpHints())
 	}
 	// Ahead of the focus: the pane can be opened from the detail column, which
 	// keeps the focus it had for when the pane closes again.
 	if m.showNotes {
-		return m.keys.NotesHints()
+		return fromTheEnd(m.keys.NotesHints())
 	}
-	if m.focus == focusBar {
-		return m.keys.BarHints()
-	}
-	if m.focus == focusSide {
-		return m.keys.SideHints()
+	if m.phase == phaseReview {
+		return fromTheEnd(m.keys.ReviewHints())
 	}
 	if m.showIssues {
-		return m.keys.IssueHints()
+		return fromTheEnd(m.keys.IssueHints())
 	}
 
 	switch m.phase {
-	case phaseScanning:
-		return m.keys.ScanHints()
 	case phaseApplying:
-		return m.keys.ApplyHints()
+		return fromTheEnd(m.keys.ApplyHints())
 	case phaseRestartPrompt, phaseRestarting:
-		return m.keys.RestartHints()
-	default:
-		return m.keys.BrowseHints()
+		return fromTheEnd(m.keys.RestartHints())
 	}
+
+	if m.focus == focusSide {
+		return fromTheEnd(m.keys.SideHints())
+	}
+	e, ok := m.currentEntry()
+	if !ok {
+		return fromTheEnd(m.keys.EmptyHints())
+	}
+	onHeader := e.kind == entryHeader
+	return m.keys.listHints(onHeader, onHeader && m.collapsed[e.path],
+		m.phase == phaseBrowsing, len(m.scanErrs) > 0)
 }
 
-// helpDialog is the `?` view: every binding, grouped by what it acts on and laid
-// out in columns, in a box centred over the pane. A dialog rather than a taller
-// footer, which would shove the list off the top of the screen.
+// helpDialog is the `?` view: the whole key set as one small panel, in a box
+// centred over the pane. A dialog rather than a taller footer, which would
+// shove the list off the top of the screen.
 func (m Model) helpDialog() string {
 	h := m.fullPaneHeight()
-
-	// Sized to its contents: a fixed width silently truncates whichever group
-	// grows past it.
 	avail := clampWidth(m.width) - boxChrome
 
-	title := lipgloss.NewStyle().Foreground(m.theme.Accent).Bold(true).Render("KEYS") +
-		m.theme.dim().Render("  everything ccu binds")
+	panel := m.theme.HelpPanel(m.keys.HelpEntries(len(m.scanErrs) > 0), m.keys.HelpJump(), avail)
+	title := m.theme.accent().Render("keys")
+	closing := m.theme.dim().Render("? or esc closes this")
 
-	// Four lines belong to the title, the closing hint and the blank line before
-	// each. The panel gets what is left and is what shrinks on a short terminal;
-	// trimming the hint would leave a dialog that never says how to dismiss itself.
-	room := max(h-2-4, 1)
-	panel := m.theme.HelpPanel(m.keys.HelpSections(), avail, room)
-	if len(panel) > room {
-		panel = panel[:room]
+	// The keys are what the dialog is for, so the title and the blank lines are
+	// what a short terminal gives up first. The closing line stays as long as
+	// there are two lines at all.
+	room := max(h-2, 1)
+	var body []string
+	switch {
+	case len(panel)+4 <= room:
+		body = append([]string{title, ""}, panel...)
+		body = append(body, "", closing)
+	case len(panel)+1 <= room:
+		body = append(append(body, panel...), closing)
+	case room >= 2:
+		body = append(append(body, panel[:room-1]...), closing)
+	default:
+		body = panel[:room]
 	}
-
-	body := append([]string{title, ""}, panel...)
-	body = append(body, "", m.theme.dim().Render("? or esc closes this"))
 
 	inner := 0
 	for _, l := range body {
 		inner = max(inner, lipgloss.Width(l))
 	}
-	inner = min(max(inner, 40), avail)
+	inner = min(inner, avail)
 
-	box := m.theme.Box(body, inner, min(len(body), max(h-2, 1)), true)
+	box := m.theme.Box(body, inner, len(body), true)
 
 	// Centred and pushed down far enough to read as a dialog over the pane rather
 	// than as the pane having changed shape.
@@ -216,12 +233,8 @@ func (m Model) helpDialog() string {
 // fullPaneHeight is every row between the top chrome and the footer, for the
 // views that replace the whole pane rather than drawing inside its boxes.
 func (m Model) fullPaneHeight() int {
-	h := m.listHeight()
-	if sidebarWidth(m.width) > 0 {
-		h += 2 // the boxed pane's own frame rows, which a full-pane view occupies too
-	}
 	// Such a view replaces the stacked panel as well, so its rows are free too.
-	return h + m.stackedSidebarHeight()
+	return m.listHeight() + m.stackedSidebarHeight()
 }
 
 // status renders one status line, truncated with an ellipsis before styling so a
@@ -230,55 +243,15 @@ func (m Model) status(kind StatusKind, text string) string {
 	return m.theme.Status(kind, truncatePlain(text, clampWidth(m.width)-2))
 }
 
-func (m Model) statusLine() string {
-	switch m.phase {
-	case phaseScanning:
-		// Skipped images are logged while the scan runs, so the progress line has to
-		// carry them or they surface only once the scan is over.
-		line := fmt.Sprintf("%s checked %d/%d files · %d update(s)",
-			m.spinner.View(), m.checked, m.total, len(m.rows))
-		if n := len(m.scanErrs); n > 0 {
-			return m.status(StatusWarn, fmt.Sprintf("%s · %d issue(s) — press i", line, n))
-		}
-		return m.status(StatusInfo, line)
-	case phaseApplying:
-		return m.status(StatusInfo, fmt.Sprintf("applying… %d remaining", m.applyActive+len(m.applyQueue)))
-	case phaseRestartPrompt:
-		return m.status(StatusWarn, fmt.Sprintf("restart %d compose file(s) with docker compose up -d? (y/n)",
-			len(m.affectedFiles())))
-	}
-
-	// Scan failures and captured log records share this line, which stays exactly
-	// one row tall so the list never shifts. Hence it names the key that shows
-	// them all rather than trying to fit more than the newest.
-	if n := len(m.scanErrs); n > 0 && m.statusKind != StatusWarn {
-		return m.status(StatusError, fmt.Sprintf("%d issue(s) — press i · last: %v", n, m.scanErrs[n-1]))
-	}
-	if m.statusText == "" {
-		return m.status(StatusInfo, fmt.Sprintf("%d selected of %d", m.selectedCount(), m.eligibleCount()))
-	}
-	return m.status(m.statusKind, m.statusText)
-}
-
 // listHeight is how many list lines fit: whatever the fixed chrome leaves over,
-// which keeps the frame exactly as tall as the terminal. A boxed frame's two
-// border rows come out here, so scrolling and drawing agree about them.
+// which keeps the frame exactly as tall as the terminal. The panel beside the
+// list costs it nothing — the list has no border of its own to pay for.
 func (m Model) listHeight() int {
 	h := m.viewHeight() - topChrome - m.bottomHeight()
-	if sidebarWidth(m.width) > 0 {
-		h -= 2
-	}
 	// The stacked panel is drawn inside the pane, so its rows come out of the same
 	// budget.
 	h -= m.stackedSidebarHeight()
 	return max(h, 1)
-}
-
-func (m Model) blockHeight(s string) int {
-	if s == "" {
-		return 0
-	}
-	return strings.Count(strings.TrimRight(s, "\n"), "\n") + 1
 }
 
 func (m Model) listView() string {
@@ -287,38 +260,32 @@ func (m Model) listView() string {
 	}
 
 	h := m.listHeight()
-	offset := max(min(m.offset, len(m.entries)-h), 0)
-	end := min(offset+h, len(m.entries))
+	offset := max(min(m.offset, len(m.lines)-h), 0)
+	end := min(offset+h, len(m.lines))
 	w := m.listWidth()
 
-	// Entries are one line each, so the window is a plain slice and a list far
-	// longer than the terminal costs no more to draw than a short one.
+	// Display lines are one row each, so the window is a plain slice and a list
+	// far longer than the terminal costs no more to draw than a short one.
+	cols := measureCols(m.rows, m.visible)
+	indent := strings.Repeat(" ", groupRowIndent)
 	lines := make([]string, 0, end-offset)
-	for i := offset; i < end; i++ {
+	for _, i := range m.lines[offset:end] {
+		if i == lineBlank {
+			lines = append(lines, "")
+			continue
+		}
 		e := m.entries[i]
 		if e.kind == entryHeader {
 			lines = append(lines, m.theme.GroupHeader(m.groupInfo(e.node, i == m.cursor), w))
 			continue
 		}
-		// A row is indented one level past the compose file that owns it. The indent
-		// is unstyled and the line rendered into what is left, as the header does
-		// it, so the cursor highlight starts at the text rather than the margin.
-		indent := strings.Repeat("  ", m.rowDepth(e))
-		lines = append(lines, indent+m.theme.RowLine(m.rows[e.row], i == m.cursor, w-len(indent)))
+		// A row sits in from its file's header. The indent is part of the cursor
+		// bar, so the highlight runs the full width on a row as it does on a header.
+		row := m.theme.rowLine(m.rows[e.row], false, w-groupRowIndent, cols)
+		lines = append(lines, m.theme.bar(indent+row, w, i == m.cursor))
 	}
 
 	return strings.Join(lines, "\n")
-}
-
-// rowDepth is how far a row entry is indented: one level past its compose file's
-// node. A row whose file is missing from the tree — possible only between a
-// filter change and the rebuild that follows — falls back to a single level.
-func (m Model) rowDepth(e entry) int {
-	n := m.fileNode(e.path)
-	if n < 0 {
-		return 1
-	}
-	return m.nodes[n].depth + 1
 }
 
 // issueParts splits a collected issue into its message and its attributes. Only
@@ -372,7 +339,7 @@ func (m Model) issuesView() string {
 
 func (m Model) emptyText() string {
 	// Named before the filter is blamed: a file holding nothing but floating tags
-	// looks empty, and `f` is not the key that changes that.
+	// looks empty, and the tabs are not what changes that.
 	if n := m.hiddenFloatingCount(); n > 0 && len(m.visible) == 0 {
 		return fmt.Sprintf("%d floating tag(s) hidden, nothing else to report (p lists them)", n)
 	}
@@ -385,6 +352,6 @@ func (m Model) emptyText() string {
 		}
 		return "Everything is up to date"
 	}
-	return fmt.Sprintf("No %s updates at target %s (f changes the filter, t the target)",
-		m.filter.Label(), targetLabel(m.target))
+	return fmt.Sprintf("No %s updates with strategy %s (1 shows all, s changes the strategy)",
+		m.filter.Label(), headerStrategyName(m.target))
 }

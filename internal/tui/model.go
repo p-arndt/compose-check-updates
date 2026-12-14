@@ -18,6 +18,7 @@ type phase int
 const (
 	phaseScanning phase = iota
 	phaseBrowsing
+	phaseReview // the sheet listing what `a` is about to write
 	phaseApplying
 	phaseRestartPrompt
 	phaseRestarting
@@ -51,10 +52,18 @@ type Model struct {
 
 	rows    []Row
 	visible []int   // indices into rows that pass the current filter
-	entries []entry // the rendered lines: tree headers plus the rows they show
+	entries []entry // what the cursor walks: file headers plus the rows they show
 	cursor  int     // index into entries — headers are navigable too
-	offset  int     // first display line rendered, for scrolling
-	filter  Filter
+	// touched records that the user has pressed a key or turned the wheel. Until
+	// then the cursor is the program's to place, and it is kept on the first row
+	// while the scan streams rows in above and below it.
+	touched bool
+	// lines is what the list draws: an entry index per display line, or
+	// lineBlank for the empty line that sets one file's group apart from the
+	// next. Scrolling counts these lines, the cursor counts entries.
+	lines  []int
+	offset int // first display line rendered, for scrolling
+	filter Filter
 	// showFloating is whether the floating-tag rows — a "latest" offered the
 	// digest it resolves to — are listed. Named for the tag, not for the pin, so
 	// it cannot be confused with Row.Pin, which is the saved cap.
@@ -63,15 +72,15 @@ type Model struct {
 	// fetched, which the ordinary scan only does when the setting was on. Listing
 	// them otherwise has to go and get them first, once.
 	floatingResolved bool
-	// nodes is the directory tree the headers are drawn from, rebuilt alongside
-	// entries because a filter change can remove whole directories from it.
+	// nodes is the files the headers are drawn from, one group each, rebuilt
+	// alongside entries because a filter change can remove a whole file from it.
 	nodes []node
 	// nodeByKey and nodeByFile index nodes for the two lookups the list does on
 	// every keystroke: by node key (headers) and by raw compose file path (rows,
 	// which carry the scanner's path rather than the normalised key).
 	nodeByKey  map[string]int
 	nodeByFile map[string]int
-	// collapsed folds a level of the tree away, keyed by node key rather than by
+	// collapsed folds a file's rows away, keyed by node key rather than by
 	// index so it survives the re-sorts a streaming scan causes. Display-only: a
 	// folded row keeps its selection and is still applied.
 	collapsed map[string]bool
@@ -97,9 +106,8 @@ type Model struct {
 	// it by default, so every reflex key keeps its old meaning.
 	focus focusArea
 
-	// barStop is which station on the bar has the keyboard, meaningful only while
-	// focus is focusBar.
-	barStop int
+	// reviewCursor is the highlighted change on the review sheet.
+	reviewCursor int
 
 	// sideField is the sidebar's own cursor, meaningful only while focus is
 	// focusSide.

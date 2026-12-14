@@ -58,10 +58,6 @@ func (t Theme) LevelColor(level policy.Level) lipgloss.Color {
 	}
 }
 
-// badgeWidth is fixed so the columns after the badge line up regardless of
-// which level a row carries.
-const badgeWidth = 8
-
 // badgeLabels holds the word a level wears on its chip where its own name does
 // not fit: truncating "unreadable" to the chip leaves "UNREAD…", which reads as
 // a level of its own rather than as the one it is short for.
@@ -76,24 +72,8 @@ func badgeLabel(level policy.Level) string {
 	return strings.ToUpper(name)
 }
 
-// Badge renders the level tag as a fixed-width chip.
-func (t Theme) Badge(level policy.Level) string {
-	label := badgeLabel(level)
-	if label == "" {
-		label = "-"
-	}
-	label = truncatePlain(label, badgeWidth-2)
-
-	body := " " + padRight(label, badgeWidth-2) + " "
-	return lipgloss.NewStyle().
-		Foreground(lipgloss.Color("235")).
-		Background(t.LevelColor(level)).
-		Bold(true).
-		Render(body)
-}
-
-// BadgeTight is the same chip without the fixed width. Nothing lines up after a
-// badge in the sidebar, where the padding would only open a gap.
+// BadgeTight renders the level tag as a chip no wider than its word: nothing
+// lines up after a badge in the sidebar, where padding would only open a gap.
 func (t Theme) BadgeTight(level policy.Level) string {
 	label := badgeLabel(level)
 	if label == "" {
@@ -223,6 +203,13 @@ func (t Theme) dim() lipgloss.Style {
 	return lipgloss.NewStyle().Foreground(t.Dim)
 }
 
+// rule is the quiet line a group header is drawn across the list with. Darker
+// than the dim text beside it, so it structures the list without competing
+// with what the list says.
+func (t Theme) rule() lipgloss.Style {
+	return lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
+}
+
 // accent is the bold accent every header, marker and key hint is drawn in.
 func (t Theme) accent() lipgloss.Style {
 	return lipgloss.NewStyle().Foreground(t.Accent).Bold(true)
@@ -243,15 +230,15 @@ func (t Theme) sideTitle(image string, width int) string {
 // one column of padding inside each of them, so text never touches the frame.
 const boxChrome = 4
 
-// Box frames a block of lines. The frame is the only thing saying which half the
-// keyboard is talking to, so the focused box changes colour *and* weight —
-// colour alone is invisible on a terminal told not to use any. Returns innerH+2
-// lines of innerW+boxChrome, so two boxes sit side by side unmeasured.
+// Box frames a block of lines with a rounded border. Focus is carried by colour
+// alone: the focused box takes the accent, the others a quiet grey. Returns
+// innerH+2 lines of innerW+boxChrome, so two boxes sit side by side unmeasured.
 func (t Theme) Box(content []string, innerW, innerH int, focused bool) []string {
-	colour, border := t.Dim, lipgloss.RoundedBorder()
+	colour := lipgloss.Color("238")
 	if focused {
-		colour, border = t.Accent, lipgloss.ThickBorder()
+		colour = t.Accent
 	}
+	border := lipgloss.RoundedBorder()
 
 	body := make([]string, innerH)
 	for i := range body {
@@ -292,4 +279,10 @@ func (t Theme) sideText(s string, focused bool) string {
 		style = style.Bold(true)
 	}
 	return style.Render(s)
+}
+
+// displayImage drops the Docker Hub "library/" namespace, which every official
+// image carries and nobody types.
+func displayImage(name string) string {
+	return strings.TrimPrefix(strings.TrimPrefix(name, "docker.io/"), "library/")
 }

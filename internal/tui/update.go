@@ -28,6 +28,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if !ok {
 		return next, cmd
 	}
+	// The detail column describes a row. A filter change or a jump can leave the
+	// cursor on a file header, and the keyboard must not stay in a column that
+	// is no longer drawn.
+	if nm.focus == focusSide && nm.currentRow() == nil {
+		nm.focus = focusList
+	}
 	if pf := nm.prefetchNotes(); pf != nil {
 		return nm, tea.Batch(cmd, pf)
 	}

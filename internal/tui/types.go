@@ -24,9 +24,6 @@ const (
 	FilterDigest
 )
 
-// Next cycles to the following filter, wrapping around at the end.
-func (f Filter) Next() Filter { return stepFilter(f, 1) }
-
 // Label is the human-readable name used in the legend and footer.
 func (f Filter) Label() string {
 	switch f {
@@ -113,14 +110,14 @@ type Row struct {
 func (r Row) FilePath() string { return r.Update.FilePath }
 
 // Actionable reports whether the row may be selected and applied. An image ccu
-// could not read has no tag to write, so it is listed but never ticked: `A` must
+// could not read has no tag to write, so it is listed but never ticked: `a` must
 // not be able to sweep it up along with the rows that do have a target.
 func (r Row) Actionable() bool {
 	return !r.NoTarget && r.State == RowPending && !r.Update.IsUnreadable()
 }
 
 // otherTargets counts the alternative levels this image could be pointed at, so
-// the list can hint that `T` would do something here.
+// the list can hint that ←→ would do something here.
 func (r Row) otherTargets() int {
 	n := len(r.Update.AvailableTargets())
 	if n <= 1 {
@@ -151,14 +148,14 @@ const (
 	entryRow
 )
 
-// entry is one rendered line of the list. Headers are entries in their own right
-// so the cursor can land on a level of the tree and fold it, which also keeps the
-// rendered line index and the cursor index the same number.
+// entry is one thing the cursor can stand on. Headers are entries in their own
+// right so the cursor can land on a file and fold it. The blank lines between
+// groups are not entries: see Model.lines.
 type entry struct {
 	kind entryKind
-	// path is the node key for a header — any prefix of the tree, not only a
-	// file — and the compose file path for a row. A row keeps the raw path the
-	// scanner reported so it still matches its rowKey and its Row.
+	// path is the node key for a header and the compose file path for a row. A
+	// row keeps the raw path the scanner reported so it still matches its rowKey
+	// and its Row.
 	path string
 	row  int // index into Model.rows; -1 on a header
 	node int // index into Model.nodes; -1 on a row

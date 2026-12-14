@@ -9,48 +9,45 @@ import (
 )
 
 func (m Model) handleApply() (tea.Model, tea.Cmd) {
+	if len(m.selectedRows()) == 0 {
+		m.setStatus(StatusWarn, "nothing ticked · press space on a row, then a")
+		return m, nil
+	}
+	// Nothing is written yet: the review sheet shows every change first.
+	m.phase = phaseReview
+	m.reviewCursor = 0
+	m.focus = focusList
+	return m, nil
+}
+
+// confirmReview writes what the review sheet listed.
+func (m Model) confirmReview() (tea.Model, tea.Cmd) {
 	cmd := m.beginApply(m.selectedRows())
 	if cmd == nil {
-		m.setStatus(StatusWarn, "nothing selected — press space to select updates")
+		m.phase = phaseBrowsing
+		m.setStatus(StatusWarn, "nothing ticked any more")
 		return m, nil
 	}
 	m.cancel() // a still-running scan would keep appending rows mid-apply
 	return m, cmd
 }
 
-// handleApplyRow writes just the row under the cursor, reading and setting no
-// selection, so it never disturbs one built up for A.
-func (m Model) handleApplyRow() (tea.Model, tea.Cmd) {
-	r := m.currentRow()
-	if r == nil {
-		m.setStatus(StatusWarn, "no image under the cursor — press u on an update row")
-		return m, nil
-	}
-	switch {
-	case r.State == RowApplied:
-		m.setStatus(StatusInfo, "this update has already been applied")
-		return m, nil
-	case r.Update.IsUnreadable():
-		// Update() would refuse this row anyway; saying so here keeps the reason
-		// in front of the user instead of turning it into a failed apply.
-		m.setStatus(StatusWarn, r.Update.UnreadableMessage)
-		return m, nil
-	case r.NoTarget:
-		m.setStatus(StatusWarn, fmt.Sprintf("no %s release for this image — press T to retarget it", targetLabel(r.Target)))
-		return m, nil
-	}
-
-	cmd := m.beginApply([]Row{*r})
-	m.cancel()
-	return m, cmd
-}
-
-// toggleCurrent is space/enter: on a header it folds that node, on a row it flips
-// the selection. A row with nothing at the current target has no tag to write and
-// cannot be selected. Neither key ever writes — that is what A and u are for.
+// toggleCurrent is space: on a row it flips the tick, on a header it ticks the
+// whole file. A row with nothing at the current target has no tag to write and
+// cannot be ticked. It never writes — that is what a and the review are for.
 func (m *Model) toggleCurrent() {
 	if e, ok := m.currentEntry(); ok && e.kind == entryHeader {
-		m.toggleGroup(e.path)
+		// space on a header ticks everything under it, or clears it when all of
+		// it is ticked already. Folding is enter / ←→.
+		node := m.cursorNode()
+		all := true
+		for _, ri := range m.nodeRows(node) {
+			if r := m.rows[ri]; r.Actionable() && !r.Selected {
+				all = false
+				break
+			}
+		}
+		m.setFileSelected(node, !all)
 		return
 	}
 	if r := m.currentRow(); r != nil && r.Actionable() {
@@ -58,10 +55,7 @@ func (m *Model) toggleCurrent() {
 	}
 }
 
-// cycleFilter steps the display filter forward.
-func (m *Model) cycleFilter() { m.setFilter(m.filter.Next()) }
-
-// setFilter is the same move with the value named rather than stepped.
+// setFilter switches to one of the filter tabs.
 func (m *Model) setFilter(f Filter) {
 	m.filter = f
 	m.rebuild(m.cursorKey())
@@ -76,7 +70,7 @@ func (m *Model) cycleTarget() { m.setTargetAnnounced(nextTarget(m.target)) }
 // the same trace.
 func (m *Model) setTargetAnnounced(t Target) {
 	m.setTarget(t)
-	m.setStatus(StatusInfo, fmt.Sprintf("target level: %s", targetLabel(t)))
+	m.setStatus(StatusInfo, "strategy: "+headerStrategyName(t))
 }
 
 // Nothing to browse is a no-op with an explanation rather than an empty pane.
@@ -86,7 +80,7 @@ func (m *Model) setTargetAnnounced(t Target) {
 func (m *Model) toggleFloating() tea.Cmd {
 	m.showFloating = !m.showFloating
 
-	// Hidden rows may not stay selected: `A` would then write a digest into a
+	// Hidden rows may not stay selected: `a` would then write a digest into a
 	// line the user cannot see, and the apply count would name rows no header
 	// reports.
 	if !m.showFloating {

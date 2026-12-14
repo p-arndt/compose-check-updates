@@ -51,8 +51,8 @@ func TestUnreadableRowSurvivesEveryFilter(t *testing.T) {
 	}
 }
 
-// Nothing was resolved for it, so there is nothing to write: neither space nor
-// the sweeping selects may tick it.
+// Nothing was resolved for it, so there is nothing to write: space may tick it
+// neither on the row nor from its file header.
 func TestUnreadableRowCannotBeSelected(t *testing.T) {
 	t.Parallel()
 
@@ -61,27 +61,16 @@ func TestUnreadableRowCannotBeSelected(t *testing.T) {
 
 	assert.False(t, rowFor(t, m, "vert").Actionable())
 
-	// The cursor onto the row (the file header is the first entry), then space.
-	m = feed(t, m, keyMsg("j"), keyMsg(" "))
+	// The cursor starts on the row.
+	require.NotNil(t, m.currentRow())
+	m = feed(t, m, keyMsg(" "))
 	assert.False(t, rowFor(t, m, "vert").Selected)
 
-	m = feed(t, m, keyMsg("a"))
+	// From the header space ticks the whole file, and still not this row.
+	m = feed(t, m, keyMsg("k"), keyMsg(" "))
+	require.Nil(t, m.currentRow())
 	assert.False(t, rowFor(t, m, "vert").Selected)
 	assert.Zero(t, m.selectedCount())
-}
-
-// `u` on the row says why rather than starting an apply that Update() would
-// refuse: the reason is what the user is here for.
-func TestApplyRowOnAnUnreadableRowExplainsItself(t *testing.T) {
-	t.Parallel()
-
-	m := newTestModel()
-	m = feed(t, m, unreadableEvent("a/compose.yml", "vert", "sha-e1c83ba", check.ReasonNoTagForDigest))
-	m = feed(t, m, keyMsg("j"), keyMsg("u"))
-
-	assert.Equal(t, phaseBrowsing, m.phase)
-	assert.Equal(t, StatusWarn, m.statusKind)
-	assert.Contains(t, m.statusText, "versioning: loose")
 }
 
 // The row has to read as a state of its own: not an update waiting to be ticked,
@@ -93,13 +82,10 @@ func TestUnreadableRowRendersAsItsOwnState(t *testing.T) {
 	m = feed(t, m, unreadableEvent("a/compose.yml", "vert", "sha-e1c83ba", check.ReasonNoTagForDigest))
 
 	r := *rowFor(t, m, "vert")
-	assert.Equal(t, "unreadable · "+check.ReasonNoTagForDigest, rowTailPlain(r, r.otherTargets()))
-	assert.Contains(t, m.theme.RowLine(r, false, 100), "[!]")
-
-	// The badge has to name the state within the width a chip has.
-	badge := m.theme.Badge(policy.LevelUnreadable)
-	assert.Contains(t, badge, "UNREAD")
-	assert.NotContains(t, badge, "…")
+	out := plain(m.theme.RowLine(r, false, 120))
+	assert.Contains(t, out, "!", "the mark is the state, not a tick box")
+	assert.Contains(t, out, "unreadable · "+check.ReasonNoTagForDigest)
+	assert.NotContains(t, out, "‹+", "a reason row carries no version count")
 
 	// Its own colour, or the row reads as one of the levels it is not.
 	theme := DefaultTheme()
@@ -108,6 +94,6 @@ func TestUnreadableRowRendersAsItsOwnState(t *testing.T) {
 
 	// The sidebar is where the way out lives: on a row ccu could not read, the
 	// versioning field is the only setting that can change anything about it.
-	m = feed(t, m, keyMsg("down")) // off the file header, onto the row itself
+	require.NotNil(t, m.currentRow(), "the cursor starts on the row itself")
 	assert.Contains(t, strings.Join(m.sidebarLines(38, 20), "\n"), "versioning")
 }

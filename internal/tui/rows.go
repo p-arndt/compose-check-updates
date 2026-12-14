@@ -44,6 +44,19 @@ func (m *Model) addRow(r Row) {
 	m.rows = slices.Insert(m.rows, i, r)
 
 	m.rebuild(key)
+	if !m.touched {
+		m.cursorToFirstRow()
+	}
+}
+
+// cursorToFirstRow puts the cursor on the first image rather than on the file
+// header above it: a row is what every key acts on, so that is where a session
+// starts. Rows arrive in any order, so this is repeated until the user takes
+// the cursor over.
+func (m *Model) cursorToFirstRow() {
+	if i := slices.IndexFunc(m.entries, func(e entry) bool { return e.kind == entryRow }); i >= 0 {
+		m.cursor = i
+	}
 }
 
 // compareRows is the list order: by compose file, then image, then the tag the
@@ -102,7 +115,7 @@ func (m Model) cursorKey() string {
 
 // rowEligible reports whether a row is part of what the list is about at all,
 // the level filter aside. A floating-tag pin is not, until the user asks for
-// those: a header reading "1 of 2 updates" would send them to `f`, which cannot
+// those: a header reading "1 of 2 updates" would send them to the tabs, which cannot
 // reveal it.
 func (m Model) rowEligible(r Row) bool {
 	if r.Level == policy.LevelPin {
@@ -167,8 +180,8 @@ func (m *Model) rebuild(keepKey string) {
 		}
 	}
 
-	// The tree is derived purely from the visible rows, so a filter that empties a
-	// directory removes its headers too instead of leaving empty folds.
+	// The groups are derived purely from the visible rows, so a filter that
+	// empties a file removes its header too instead of leaving an empty fold.
 	paths := make([]string, 0, len(m.visible))
 	seen := make(map[string]bool, len(m.visible))
 	for _, ri := range m.visible {
@@ -186,23 +199,18 @@ func (m *Model) rebuild(keepKey string) {
 		}
 	}
 
-	// One header per node in depth-first order, then a file node's rows unless it
-	// is folded. A collapsed node keeps its own header, so nothing vanishes
-	// silently. Parents precede children, so hiding propagates in one pass.
+	// One header per file, then its rows unless it is folded. A collapsed file
+	// keeps its own header, so nothing vanishes silently.
 	m.entries = m.entries[:0]
-	hidden := make([]bool, len(m.nodes))
 	for i, n := range m.nodes {
-		if p := n.parent; p >= 0 && (hidden[p] || m.collapsed[m.nodes[p].key]) {
-			hidden[i] = true
-			continue
-		}
 		m.entries = append(m.entries, entry{kind: entryHeader, path: n.key, row: -1, node: i})
-		if n.isFile && !m.collapsed[n.key] {
+		if !m.collapsed[n.key] {
 			for _, ri := range rowsByNode[i] {
 				m.entries = append(m.entries, entry{kind: entryRow, path: m.rows[ri].FilePath(), row: ri, node: -1})
 			}
 		}
 	}
+	m.layoutLines()
 
 	if keepKey != "" {
 		if i := m.entryIndex(keepKey); i >= 0 {
@@ -219,39 +227,20 @@ func (m *Model) rebuild(keepKey string) {
 	m.clampCursor()
 }
 
-// ancestorHeader is the entry index of the deepest header still drawn for a
-// path: the node itself when it survived, otherwise its closest ancestor. The
-// prefix search covers the case a filter change produces, where the node is gone.
+// ancestorHeader is the entry index of the header a path belongs under, or -1
+// when its file is no longer in the list — a filter change can remove it whole.
 func (m Model) ancestorHeader(path string) int {
 	if path == "" {
 		return -1
 	}
-
-	start, ok := m.nodeByFile[path]
+	n, ok := m.nodeByFile[path]
 	if !ok {
-		start, ok = m.nodeByKey[path]
+		n, ok = m.nodeByKey[strings.Join(pathSegments(path), "/")]
 	}
 	if !ok {
-		start = -1
-		key := strings.Join(pathSegments(path), "/")
-		for i, n := range m.nodes {
-			if n.key != key && !strings.HasPrefix(key, n.key+"/") {
-				continue
-			}
-			// Longest match wins: it is the deepest surviving ancestor, and so
-			// the smallest jump away from where the user was.
-			if start < 0 || len(n.key) > len(m.nodes[start].key) {
-				start = i
-			}
-		}
+		return -1
 	}
-
-	for i := start; i >= 0; i = m.nodes[i].parent {
-		if e := m.headerIndex(i); e >= 0 {
-			return e
-		}
-	}
-	return -1
+	return m.headerIndex(n)
 }
 
 func (m *Model) rowByKey(key string) *Row {

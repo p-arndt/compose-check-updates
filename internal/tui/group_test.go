@@ -18,6 +18,21 @@ var groupAnsi = regexp.MustCompile(`\x1b\[[0-9;]*m`)
 
 func plainText(s string) string { return groupAnsi.ReplaceAllString(s, "") }
 
+// headerText is plainText with the padding a header gets to fill its bar trimmed.
+func headerText(s string) string { return strings.TrimRight(plainText(s), " ") }
+
+// displayIndex maps a visible-row index to its line in the rendered list, or -1
+// when the row's group is collapsed and it is not on screen at all.
+func displayIndex(m Model, vi int) int {
+	ri := m.visible[vi]
+	for i, e := range m.entries {
+		if e.kind == entryRow && e.row == ri {
+			return m.lineOf(i)
+		}
+	}
+	return -1
+}
+
 func homeKey() tea.KeyMsg { return tea.KeyMsg{Type: tea.KeyHome} }
 func endKey() tea.KeyMsg  { return tea.KeyMsg{Type: tea.KeyEnd} }
 
@@ -41,7 +56,9 @@ func cursorOnHeader(m Model) bool {
 	return ok && e.kind == entryHeader
 }
 
-// twoGroups is the fixture most collapse tests use: two files, two images each.
+// twoGroups is two files of two rows each, with the cursor on the first file's
+// header: these tests are about headers and folding, and a session starts one
+// line further down, on the first row.
 func twoGroups(t *testing.T) Model {
 	t.Helper()
 	m := newTestModel()
@@ -50,6 +67,7 @@ func twoGroups(t *testing.T) Model {
 		updateEvent("a/compose.yml", "postgres", "15", "16", "major"),
 		updateEvent("b/compose.yml", "redis", "7.0", "7.2", "minor"),
 		updateEvent("b/compose.yml", "traefik", "2.9", "3.0", "major"),
+		homeKey(),
 	)
 }
 
@@ -62,7 +80,7 @@ func TestHeadersAreEntriesAndCollapseHidesOnlyRows(t *testing.T) {
 		"b/compose.yml", "b/compose.yml/redis", "b/compose.yml/traefik",
 	}, entryPaths(m))
 
-	m = feed(t, m, keyMsg("z")) // cursor starts on a/compose.yml's header
+	m = feed(t, m, keyMsg("enter")) // the cursor is on a/compose.yml's header
 	assert.Equal(t, []string{
 		"a/compose.yml",
 		"b/compose.yml", "b/compose.yml/redis", "b/compose.yml/traefik",
@@ -73,36 +91,43 @@ func TestHeadersAreEntriesAndCollapseHidesOnlyRows(t *testing.T) {
 	assert.Len(t, m.rows, 4)
 }
 
-// space and enter are the same key as far as the list is concerned, so the same
-// table drives both rather than a near-copy of this test drifting out of sync.
-func TestSpaceOnHeaderFoldsAndOnRowSelects(t *testing.T) {
+// space ticks and enter folds: two keys with two jobs. A header's space reaches
+// everything beneath it; its enter only folds, and folding selects nothing.
+func TestSpaceOnHeaderTicksTheSubtreeAndEnterFolds(t *testing.T) {
 	t.Parallel()
 
-	for _, k := range []string{" ", "enter"} {
-		t.Run(k, func(t *testing.T) {
-			t.Parallel()
+	m := twoGroups(t)
 
-			m := twoGroups(t)
+	m = feed(t, m, keyMsg(" ")) // cursor on a/compose.yml's header: ticks both rows
+	assert.Equal(t, 2, m.selectedCount(), "space on a header ticks everything under it")
+	assert.False(t, m.collapsed["a/compose.yml"], "space must not fold")
 
-			m = feed(t, m, keyMsg(k)) // on the header: folds
-			assert.True(t, m.collapsed["a/compose.yml"])
-			assert.Equal(t, 0, m.selectedCount(), "toggling a header must not select anything")
+	m = feed(t, m, keyMsg(" ")) // all of it ticked now: space clears it
+	assert.Equal(t, 0, m.selectedCount())
 
-			m = feed(t, m, keyMsg(k)) // unfold again
-			require.False(t, m.collapsed["a/compose.yml"])
+	m = feed(t, m, keyMsg("enter")) // enter folds
+	assert.True(t, m.collapsed["a/compose.yml"])
+	assert.Equal(t, 0, m.selectedCount(), "folding must not select anything")
 
-			m = feed(t, m, keyMsg("j"), keyMsg(k)) // on a row: selects
-			assert.Equal(t, 1, m.selectedCount())
-			assert.False(t, m.collapsed["a/compose.yml"])
-		})
-	}
+	m = feed(t, m, keyMsg("enter")) // and unfolds again
+	assert.False(t, m.collapsed["a/compose.yml"])
+}
+
+func TestSpaceOnRowTicksOnlyThatRow(t *testing.T) {
+	t.Parallel()
+
+	m := twoGroups(t)
+
+	m = feed(t, m, keyMsg("j"), keyMsg(" ")) // onto a/caddy, then tick it
+	assert.Equal(t, 1, m.selectedCount())
+	assert.False(t, m.collapsed["a/compose.yml"])
 }
 
 func TestCollapseStateSurvivesNewRowsAndResorts(t *testing.T) {
 	t.Parallel()
 
 	m := twoGroups(t)
-	m = feed(t, m, keyMsg("z")) // fold a/compose.yml
+	m = feed(t, m, keyMsg("enter")) // fold a/compose.yml
 	require.True(t, m.collapsed["a/compose.yml"])
 
 	// A row streaming into the folded group mid-scan must not re-expand it.
@@ -118,34 +143,15 @@ func TestCollapseStateSurvivesNewRowsAndResorts(t *testing.T) {
 	assert.True(t, m.collapsed["a/compose.yml"])
 
 	// Nor a filter change, which rebuilds the whole list.
-	m = feed(t, m, keyMsg("f"))
+	m = feed(t, m, keyMsg("2"))
 	assert.True(t, m.collapsed["a/compose.yml"])
-}
-
-func TestCollapsingMovesTheCursorToTheHeader(t *testing.T) {
-	t.Parallel()
-
-	m := twoGroups(t)
-	m = feed(t, m, keyMsg("j"), keyMsg("j")) // onto a/postgres, inside the group
-	require.Equal(t, "postgres", m.currentRow().Update.ImageName)
-
-	m = feed(t, m, keyMsg("z"))
-	assert.True(t, cursorOnHeader(m))
-	assert.Equal(t, "a/compose.yml", m.cursorGroup())
-	assert.Equal(t, 0, m.cursor)
-	assert.Nil(t, m.currentRow(), "the cursor must not point into a hidden group")
-
-	// Expanding leaves the cursor on the header rather than jumping the viewport.
-	m = feed(t, m, keyMsg("z"))
-	assert.True(t, cursorOnHeader(m))
-	assert.Equal(t, 0, m.cursor)
 }
 
 func TestNavigationSkipsHiddenRows(t *testing.T) {
 	t.Parallel()
 
 	m := twoGroups(t)
-	m = feed(t, m, keyMsg("z")) // fold the first group
+	m = feed(t, m, keyMsg("enter")) // fold the first group
 	require.True(t, cursorOnHeader(m))
 
 	// Down from a collapsed header lands on the NEXT group's header.
@@ -159,25 +165,15 @@ func TestNavigationSkipsHiddenRows(t *testing.T) {
 	assert.True(t, cursorOnHeader(m))
 }
 
-func TestCollapseAllAndExpandAllKeepTheCursorInRange(t *testing.T) {
+func TestNavigationStaysInRangeWithEverythingFolded(t *testing.T) {
 	t.Parallel()
 
 	m := twoGroups(t)
-	m = feed(t, m, endKey()) // last entry
-	require.Equal(t, len(m.entries)-1, m.cursor)
-
-	m = feed(t, m, keyMsg("C"))
-	assert.Equal(t, []string{"a/compose.yml", "b/compose.yml"}, entryPaths(m))
-	assert.True(t, m.cursor >= 0 && m.cursor < len(m.entries))
+	m = feed(t, m, keyMsg("enter"), keyMsg("j"), keyMsg("enter")) // fold both files
+	require.Equal(t, []string{"a/compose.yml", "b/compose.yml"}, entryPaths(m))
 	assert.True(t, cursorOnHeader(m))
-	assert.Equal(t, "b/compose.yml", m.cursorGroup(), "the cursor stays on the group it was in")
+	assert.Equal(t, "b/compose.yml", m.cursorGroup(), "the cursor stays on the group it folded")
 
-	m = feed(t, m, keyMsg("E"))
-	assert.Len(t, m.entries, 6)
-	assert.True(t, m.cursor >= 0 && m.cursor < len(m.entries))
-
-	// Every navigation key must stay in range with everything folded.
-	m = feed(t, m, keyMsg("C"))
 	for _, k := range []string{"j", "j", "j", "k", "k", "k"} {
 		m = feed(t, m, keyMsg(k))
 		require.True(t, m.cursor >= 0 && m.cursor < len(m.entries))
@@ -186,6 +182,13 @@ func TestCollapseAllAndExpandAllKeepTheCursorInRange(t *testing.T) {
 	assert.Equal(t, 0, m.cursor)
 	m = feed(t, m, endKey())
 	assert.Equal(t, len(m.entries)-1, m.cursor)
+
+	// ← folds and → unfolds as well, and neither does anything twice.
+	m = feed(t, m, keyMsg("right"), keyMsg("left"), keyMsg("left"))
+	assert.True(t, m.collapsed["b/compose.yml"])
+	m = feed(t, m, keyMsg("right"))
+	assert.False(t, m.collapsed["b/compose.yml"])
+	assert.Len(t, m.entries, 4)
 }
 
 // THE correctness requirement: collapsing is a display operation. A selection
@@ -197,7 +200,7 @@ func TestSelectionsInsideACollapsedGroupStillApply(t *testing.T) {
 	m = feed(t, m, keyMsg("j"), keyMsg(" ")) // select a/caddy
 	require.Equal(t, 1, m.selectedCount())
 
-	m = feed(t, m, keyMsg("z")) // fold the group holding it
+	m = feed(t, m, keyMsg("k"), keyMsg("enter")) // back onto the header, fold the group holding it
 	require.True(t, m.collapsed["a/compose.yml"])
 
 	// Hidden, but still counted and still actionable.
@@ -206,10 +209,13 @@ func TestSelectionsInsideACollapsedGroupStillApply(t *testing.T) {
 	assert.Equal(t, "caddy", m.selectedRows()[0].Update.ImageName)
 	assert.True(t, m.selectedRows()[0].Actionable())
 
-	// And still applied: A queues it even though its group is folded away.
-	next, cmd := m.Update(keyMsg("A"))
+	// And still applied: a opens the review sheet, which lists the folded row too,
+	// and enter writes it.
+	m = feed(t, m, keyMsg("a"))
+	require.Equal(t, phaseReview, m.phase)
+	next, cmd := m.Update(keyMsg("enter"))
 	m = next.(Model)
-	require.NotNil(t, cmd, "a folded selection must not turn A into a no-op")
+	require.NotNil(t, cmd, "a folded selection must not turn enter into a no-op")
 	assert.Equal(t, phaseApplying, m.phase)
 	assert.Equal(t, 1, m.applyActive)
 
@@ -219,95 +225,109 @@ func TestSelectionsInsideACollapsedGroupStillApply(t *testing.T) {
 	assert.Equal(t, "a/compose.yml", m.affectedFiles()[0].FilePath)
 }
 
-// `a` is scoped to the subtree under the cursor, but within that scope it is
-// deliberately collapse-blind: it selects every row the *filter* shows, folded
-// or not. The header's counts are what make the folded ones visible.
-func TestSelectAllIgnoresCollapseAndHeaderReportsIt(t *testing.T) {
+// space on a header is scoped to that file, but within it it is deliberately
+// collapse-blind: it ticks every row the *filter* shows, folded or not. The
+// header's counts are what make the folded ones visible.
+func TestSpaceOnAFoldedHeaderTicksItsHiddenRows(t *testing.T) {
 	t.Parallel()
 
 	m := twoGroups(t)
-	m = feed(t, m, keyMsg("z")) // fold a/compose.yml, the cursor's group
-	m = feed(t, m, keyMsg("a"))
+	m = feed(t, m, keyMsg("enter")) // fold a/compose.yml, the cursor's group
+	m = feed(t, m, keyMsg(" "))
 
-	assert.Equal(t, 2, m.selectedCount(), "folding must not shrink what `a` selects")
+	assert.Equal(t, 2, m.selectedCount(), "folding must not shrink what space ticks")
 	assert.Len(t, m.selectedRows(), 2)
 
 	g := m.groupInfo(nodeIdx(t, m, "a/compose.yml"), false)
 	assert.Equal(t, 2, g.Selected)
-	assert.Contains(t, plainText(m.theme.GroupHeader(g, 80)), "(2 updates, 2 selected)")
+	assert.Contains(t, plainText(m.theme.GroupHeader(g, 80)), "2 updates · 2 ticked")
 
 	// Both of them are inside the folded group: the fold hid them from the list,
-	// not from `a`.
+	// not from space.
 	for _, r := range m.selectedRows() {
 		assert.Equal(t, "a/compose.yml", r.FilePath())
 	}
 
-	// The second group is reached by moving to it, and `n` clears the group it is
-	// pointed at — folded rows included.
-	m = feed(t, m, keyMsg("j"), keyMsg("a"))
+	// The second file is reached by moving to it, and a second space unticks the
+	// file it is pointed at and no other.
+	m = feed(t, m, keyMsg("j"), keyMsg(" "))
 	assert.Equal(t, 4, m.selectedCount())
 
-	m = feed(t, m, keyMsg("n"))
-	assert.Equal(t, 2, m.selectedCount(), "`n` clears the cursor's group only")
-	m = feed(t, m, keyMsg("k"), keyMsg("n"))
+	m = feed(t, m, keyMsg(" "))
+	assert.Equal(t, 2, m.selectedCount(), "space unticks the cursor's file only")
+	m = feed(t, m, keyMsg("k"), keyMsg(" "))
 	assert.Equal(t, 0, m.selectedCount())
+}
+
+// A file with some rows ticked is completed by space, not cleared: the key
+// only unticks once there is nothing left to tick.
+func TestSpaceOnAPartlyTickedHeaderTicksTheRest(t *testing.T) {
+	t.Parallel()
+
+	m := twoGroups(t)
+	m = feed(t, m, keyMsg("j"), keyMsg(" "), keyMsg("k")) // tick caddy, back onto the header
+	require.Equal(t, 1, m.selectedCount())
+
+	m = feed(t, m, keyMsg(" "))
+	assert.Equal(t, 2, m.selectedCount())
+	assert.Contains(t, m.statusText, "a/compose.yml", "the status line names the file")
 }
 
 func TestGroupHeaderRendersCountsAndArrow(t *testing.T) {
 	t.Parallel()
 
 	th := DefaultTheme()
+	// The header spans the width: arrow, path, counts, then a rule to the edge.
+	header := func(g GroupInfo) string {
+		t.Helper()
+		out := headerText(th.GroupHeader(g, 60))
+		require.Equal(t, 60, lipgloss.Width(out), "a header runs the full width: %q", out)
+		text, rule, ok := strings.Cut(out, " ─")
+		require.True(t, ok, "no rule in %q", out)
+		require.Empty(t, strings.Trim(rule, "─"), "nothing but rule after the counts: %q", out)
+		return text
+	}
 
-	expanded := plainText(th.GroupHeader(GroupInfo{
+	expanded := header(GroupInfo{
 		Path: "tests/folder1/compose.yaml", Label: "tests/folder1/compose.yaml",
 		Shown: 2, Total: 2, Selected: 1,
-	}, 80))
-	assert.Equal(t, "▾ tests/folder1/compose.yaml  (2 updates, 1 selected)", expanded)
+	})
+	assert.Equal(t, "▾ tests/folder1/compose.yaml  2 updates · 1 ticked", expanded)
 
-	collapsed := plainText(th.GroupHeader(GroupInfo{
+	collapsed := header(GroupInfo{
 		Path: "tests/folder1/compose.yaml", Label: "tests/folder1/compose.yaml",
 		Shown: 2, Total: 2, Selected: 1, Collapsed: true,
-	}, 80))
-	assert.Equal(t, "▸ tests/folder1/compose.yaml  (2 updates, 1 selected)", collapsed)
+	})
+	assert.Equal(t, "▸ tests/folder1/compose.yaml  2 updates · 1 ticked", collapsed)
+
+	// The cursor is the highlight bar alone: it adds no marker of its own.
+	onCursor := header(GroupInfo{
+		Path: "tests/folder1/compose.yaml", Label: "tests/folder1/compose.yaml",
+		Shown: 2, Total: 2, Selected: 1, Cursor: true,
+	})
+	assert.Equal(t, expanded, onCursor)
 
 	// Rows the filter hides are still accounted for, so the header never claims
 	// the file has fewer updates than it does.
-	filtered := plainText(th.GroupHeader(GroupInfo{
+	filtered := header(GroupInfo{
 		Path: "a/compose.yml", Label: "a/compose.yml",
 		Shown: 1, Total: 5, Selected: 3, Collapsed: true,
-	}, 80))
-	assert.Contains(t, filtered, "(1 of 5 updates, 3 selected)")
+	})
+	assert.Equal(t, "▸ a/compose.yml  1 of 5 updates · 3 ticked", filtered)
 
-	single := plainText(th.GroupHeader(GroupInfo{Path: "a.yml", Label: "a.yml", Shown: 1, Total: 1}, 80))
-	assert.Contains(t, single, "(1 update, 0 selected)")
+	// Nothing ticked is not worth a word.
+	assert.Equal(t, "▾ a.yml  1 update", header(GroupInfo{Path: "a.yml", Label: "a.yml", Shown: 1, Total: 1}))
 }
 
-// The header prints only the segment(s) the node owns, indented by its depth —
-// printing the full key at every level is exactly the redundancy the tree
-// replaces.
-func TestGroupHeaderPrintsTheLabelIndentedByDepth(t *testing.T) {
+// The key is identity only: it is the label that reaches the screen.
+func TestGroupHeaderPrintsTheLabelNotTheKey(t *testing.T) {
 	t.Parallel()
 
-	th := DefaultTheme()
-
-	root := plainText(th.GroupHeader(GroupInfo{
-		Path: "stacks", Label: "stacks", Depth: 0, IsDir: true, Shown: 3, Total: 3,
+	out := headerText(DefaultTheme().GroupHeader(GroupInfo{
+		Path: "stacks/blue/compose.yml", Label: "blue/compose.yml", Shown: 2, Total: 2,
 	}, 80))
-	assert.Equal(t, "▾ stacks/  (3 updates, 0 selected)", root)
-
-	child := plainText(th.GroupHeader(GroupInfo{
-		Path: "stacks/blue/compose.yml", Label: "blue/compose.yml", Depth: 1,
-		Shown: 2, Total: 2, Selected: 1,
-	}, 80))
-	assert.Equal(t, "  ▾ blue/compose.yml  (2 updates, 1 selected)", child)
-
-	grand := plainText(th.GroupHeader(GroupInfo{
-		Path: "a/b/c/compose.yml", Label: "c/compose.yml", Depth: 2, Shown: 1, Total: 1,
-	}, 80))
-	assert.Equal(t, "    ▾ c/compose.yml  (1 update, 0 selected)", grand)
-
-	// The key is identity only: it never reaches the screen.
-	assert.NotContains(t, child, "stacks/blue")
+	assert.True(t, strings.HasPrefix(out, "▾ blue/compose.yml "), out)
+	assert.NotContains(t, out, "stacks/blue")
 }
 
 func TestGroupHeaderNeverExceedsWidthAndSurvivesTinyTerminals(t *testing.T) {
@@ -320,30 +340,28 @@ func TestGroupHeaderNeverExceedsWidthAndSurvivesTinyTerminals(t *testing.T) {
 		Shown: 3, Total: 5, Selected: 2,
 	}
 
-	// A deep node's indent eats into a budget that is already tiny, which is the
-	// case a naive implementation overruns.
 	for _, w := range []int{0, 1, 5, 20, 21, 40, 120} {
-		for _, depth := range []int{0, 1, 3, 8, 20} {
-			for _, cursor := range []bool{false, true} {
-				g.Depth, g.Cursor = depth, cursor
-				for _, isDir := range []bool{false, true} {
-					g.IsDir = isDir
-					out := th.GroupHeader(g, w)
-					assert.NotContains(t, out, "\n", "headers are one line")
-					assert.LessOrEqual(t, lipgloss.Width(out), clampWidth(w),
-						"width %d depth %d", w, depth)
-				}
-			}
+		for _, cursor := range []bool{false, true} {
+			g.Cursor = cursor
+			out := th.GroupHeader(g, w)
+			assert.NotContains(t, out, "\n", "headers are one line")
+			assert.LessOrEqual(t, lipgloss.Width(out), clampWidth(w), "width %d", w)
 		}
 	}
+
+	// Too narrow for path and counts both: the path gives way from the left, and
+	// the counts — what the header is read for — stay whole.
+	narrow := headerText(th.GroupHeader(g, 40))
+	assert.True(t, strings.HasPrefix(narrow, "▾ …"), narrow)
+	assert.True(t, strings.HasSuffix(narrow, "ompose.yml  3 of 5 updates · 2 ticked"), narrow)
 }
 
 func TestGroupInfoCountsSelectionsHiddenByTheFilter(t *testing.T) {
 	t.Parallel()
 
 	m := twoGroups(t)
-	m = feed(t, m, keyMsg("a")) // select everything
-	m = feed(t, m, keyMsg("f")) // filter=major: a/compose.yml shows only postgres
+	m = tickAll(m)
+	m = feed(t, m, keyMsg("2")) // the major tab: a/compose.yml shows only postgres
 
 	g := m.groupInfo(nodeIdx(t, m, "a/compose.yml"), false)
 	assert.Equal(t, 1, g.Shown)
@@ -357,25 +375,32 @@ func TestDisplayIndexAndWindowStayConsistentWhenCollapsed(t *testing.T) {
 	m := twoGroups(t)
 	m.width, m.height = 80, 24
 
-	// Expanded: entry i is display line i, and every visible row maps to one.
+	// Expanded: every visible row maps to the display line that draws it, and
+	// the two groups are one blank line apart.
 	for vi := range m.visible {
-		di := m.displayIndex(vi)
+		di := displayIndex(m, vi)
 		require.GreaterOrEqual(t, di, 0)
-		require.Equal(t, entryRow, m.entries[di].kind)
-		require.Equal(t, m.visible[vi], m.entries[di].row)
+		e := m.entries[m.lines[di]]
+		require.Equal(t, entryRow, e.kind)
+		require.Equal(t, m.visible[vi], e.row)
 	}
-	require.Equal(t, len(m.entries), m.displayCount())
-
-	m = feed(t, m, keyMsg("z")) // fold a/compose.yml
-	assert.Equal(t, 4, m.displayCount())
-	// Its rows are no longer rendered at all.
-	assert.Equal(t, -1, m.displayIndex(0))
-	assert.Equal(t, -1, m.displayIndex(1))
-	// The survivors still map onto the exact lines the window draws.
+	require.Equal(t, len(m.entries)+1, len(m.lines))
 	lines := strings.Split(m.listView(), "\n")
+	require.Len(t, lines, len(m.lines))
+	assert.Empty(t, lines[3], "a blank line sets the second file apart from the first")
+	assert.Contains(t, plainText(lines[4]), "▾ b/compose.yml")
+
+	m = feed(t, m, keyMsg("enter")) // fold a/compose.yml
+	// Two bare headers in a row need no blank between them.
+	assert.Equal(t, 4, len(m.lines))
+	// Its rows are no longer rendered at all.
+	assert.Equal(t, -1, displayIndex(m, 0))
+	assert.Equal(t, -1, displayIndex(m, 1))
+	// The survivors still map onto the exact lines the window draws.
+	lines = strings.Split(m.listView(), "\n")
 	require.Len(t, lines, 4)
 	for vi := 2; vi < len(m.visible); vi++ {
-		di := m.displayIndex(vi)
+		di := displayIndex(m, vi)
 		require.GreaterOrEqual(t, di, 0)
 		assert.Contains(t, plainText(lines[di-m.offset]), m.rows[m.visible[vi]].Update.ImageName)
 	}
@@ -397,10 +422,13 @@ func TestScrollingKeepsTheCursorVisibleWithGroupsCollapsed(t *testing.T) {
 	h := m.listHeight()
 	require.Less(t, h, len(m.entries))
 
+	// The window scrolls by display lines — entries plus the blank lines between
+	// groups — so that is what the cursor has to be inside of.
 	assertCursorVisible := func(m Model) {
 		t.Helper()
-		require.GreaterOrEqual(t, m.cursor, m.offset)
-		require.Less(t, m.cursor, m.offset+m.listHeight())
+		line := m.lineOf(m.cursor)
+		require.GreaterOrEqual(t, line, m.offset)
+		require.Less(t, line, m.offset+m.listHeight())
 		require.LessOrEqual(t, len(strings.Split(m.listView(), "\n")), m.listHeight())
 	}
 
@@ -409,15 +437,15 @@ func TestScrollingKeepsTheCursorVisibleWithGroupsCollapsed(t *testing.T) {
 		assertCursorVisible(m)
 	}
 	// Folding under a scrolled window must not strand the offset past the end.
-	m = feed(t, m, keyMsg("C"))
+	m = foldAll(m, true)
 	assertCursorVisible(m)
-	assert.LessOrEqual(t, m.offset, max(len(m.entries)-m.listHeight(), 0))
+	assert.LessOrEqual(t, m.offset, max(len(m.lines)-m.listHeight(), 0))
 
 	for i := 0; i < len(m.entries)+3; i++ {
 		m = feed(t, m, keyMsg("k"))
 		assertCursorVisible(m)
 	}
-	m = feed(t, m, keyMsg("E"))
+	m = foldAll(m, false)
 	assertCursorVisible(m)
 }
 
@@ -426,7 +454,7 @@ func TestCollapseOnDegenerateLists(t *testing.T) {
 
 	// Empty list: every fold key must be a safe no-op.
 	m := newTestModel()
-	m = feed(t, m, keyMsg("z"), keyMsg("C"), keyMsg("E"), keyMsg(" "))
+	m = feed(t, m, keyMsg("enter"), keyMsg("left"), keyMsg("right"), keyMsg(" "))
 	assert.Empty(t, m.entries)
 	assert.Equal(t, 0, m.cursor)
 	assert.Nil(t, m.currentRow())
@@ -435,15 +463,113 @@ func TestCollapseOnDegenerateLists(t *testing.T) {
 	// A single group: folding leaves exactly its header behind.
 	m = newTestModel()
 	m = feed(t, m, updateEvent("a/compose.yml", "caddy", "2.7", "2.8", "minor"))
-	m = feed(t, m, keyMsg("z"))
+	m = feed(t, m, keyMsg("k"), keyMsg("enter"))
 	assert.Equal(t, []string{"a/compose.yml"}, entryPaths(m))
 	assert.Equal(t, 0, m.cursor)
 	assert.NotEmpty(t, m.listView())
 
 	// Folding a group the filter has emptied out leaves nothing to point at.
-	m = feed(t, m, keyMsg("f")) // filter=major, this minor row drops out
+	m = feed(t, m, keyMsg("2")) // filter=major, this minor row drops out
 	assert.Empty(t, m.entries)
 	assert.Equal(t, 0, m.cursor)
-	m = feed(t, m, keyMsg("z"), keyMsg("j"), keyMsg("k"))
+	m = feed(t, m, keyMsg("enter"), keyMsg("j"), keyMsg("k"))
 	assert.Equal(t, 0, m.cursor)
+}
+
+// The blank lines between groups are display lines the cursor never stands on,
+// so the window has to be reckoned in lines while the cursor counts entries.
+// Whatever the size and wherever the cursor goes — by step, page, wheel or
+// jump — the frame is exactly the terminal's height and the cursor is in it.
+func TestFrameHeightAndCursorHoldAcrossSizesWithSpacedGroups(t *testing.T) {
+	t.Parallel()
+
+	build := func(w, h int) Model {
+		m := newTestModel()
+		for i, p := range []string{"a", "b", "c", "d", "e", "f"} {
+			m = feed(t, m, updateEvent(p+"/compose.yml", "caddy", "2.7", "2.8", "minor"))
+			if i%2 == 0 {
+				m = feed(t, m, updateEvent(p+"/compose.yml", "redis", "7.0", "8.0", "major"))
+			}
+		}
+		return feed(t, m, tea.WindowSizeMsg{Width: w, Height: h})
+	}
+
+	check := func(m Model, what string) {
+		t.Helper()
+		require.Equal(t, m.viewHeight(), frameHeight(m.View()), "%dx%d %s: frame height", m.width, m.height, what)
+		require.LessOrEqual(t, len(strings.Split(m.listView(), "\n")), m.listHeight(),
+			"%dx%d %s: the list overran its window", m.width, m.height, what)
+		line := m.lineOf(m.cursor)
+		require.GreaterOrEqual(t, line, m.offset, "%dx%d %s: cursor above the window", m.width, m.height, what)
+		require.Less(t, line, m.offset+m.listHeight(), "%dx%d %s: cursor below the window", m.width, m.height, what)
+		require.NotEqual(t, lineBlank, m.lines[line])
+	}
+
+	wheel := func(b tea.MouseButton) tea.MouseMsg { return tea.MouseMsg{Button: b} }
+
+	for _, w := range []int{80, 120} {
+		for h := 8; h <= 30; h++ {
+			m := build(w, h)
+			check(m, "start")
+
+			for i := 0; i < len(m.entries)+2; i++ {
+				m = feed(t, m, keyMsg("j"))
+				check(m, "j")
+			}
+			require.Equal(t, len(m.entries)-1, m.cursor)
+			for i := 0; i < len(m.entries)+2; i++ {
+				m = feed(t, m, keyMsg("k"))
+				check(m, "k")
+			}
+			require.Equal(t, 0, m.cursor)
+
+			// Paging reaches both ends, and never carries an entry past unseen:
+			// between the last line one page showed and the first of the next
+			// there is at most the blank that separates two groups.
+			for i := 0; i < len(m.lines) && m.cursor < len(m.entries)-1; i++ {
+				shown, window := m.offset+m.listHeight(), m.listHeight()
+				before := m.cursor
+				m = feed(t, m, tea.KeyMsg{Type: tea.KeyPgDown})
+				check(m, "pgdown")
+				require.Greater(t, m.cursor, before, "%dx%d: pgdown must make progress", w, h)
+				// The stacked panel is taller on a row than on a header, so on a
+				// narrow terminal the window itself can change size under a page.
+				if m.listHeight() != window {
+					continue
+				}
+				for l := shown; l < m.offset; l++ {
+					require.Equal(t, lineBlank, m.lines[l], "%dx%d: pgdown skipped entry line %d", w, h, l)
+				}
+			}
+			require.Equal(t, len(m.entries)-1, m.cursor, "%dx%d: pgdown reaches the end", w, h)
+			for i := 0; i < len(m.lines) && m.cursor > 0; i++ {
+				before := m.cursor
+				m = feed(t, m, tea.KeyMsg{Type: tea.KeyPgUp})
+				check(m, "pgup")
+				require.Less(t, m.cursor, before, "%dx%d: pgup must make progress", w, h)
+			}
+			require.Equal(t, 0, m.cursor, "%dx%d: pgup reaches the top", w, h)
+
+			for i := 0; i < len(m.entries)+2; i++ {
+				m = feed(t, m, wheel(tea.MouseButtonWheelDown))
+				check(m, "wheel down")
+			}
+			require.Equal(t, len(m.entries)-1, m.cursor)
+			for i := 0; i < 5; i++ {
+				m = feed(t, m, wheel(tea.MouseButtonWheelUp))
+				check(m, "wheel up")
+			}
+
+			m = feed(t, m, homeKey())
+			check(m, "home")
+			m = feed(t, m, endKey())
+			check(m, "end")
+			m = foldAll(m, true)
+			check(m, "collapse all")
+			m = foldAll(m, false)
+			check(m, "expand all")
+			m = feed(t, m, keyMsg("2"))
+			check(m, "filter")
+		}
+	}
 }

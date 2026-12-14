@@ -10,28 +10,6 @@ import (
 	"github.com/p-arndt/compose-check-updates/internal/policy"
 )
 
-// Title renders the top bar spanning the full width.
-func (t Theme) Title(width int) string {
-	w := clampWidth(width)
-	name := truncatePlain(" compose-check-updates ", w)
-	return lipgloss.NewStyle().
-		Foreground(lipgloss.Color("235")).
-		Background(t.Accent).
-		Bold(true).
-		Width(w).
-		Render(name)
-}
-
-// FileHeader groups rows under their compose file. The path is truncated from
-// the left because the tail (the file name) identifies it, not the mount point.
-func (t Theme) FileHeader(path string, shown, total, width int) string {
-	w := clampWidth(width)
-	count := fmt.Sprintf(" (%d of %d)", shown, total)
-
-	budget := max(w-utf8.RuneCountInString(count), 4)
-	return fit(t.accent().Render(truncateLeft(path, budget))+t.dim().Render(count), w)
-}
-
 // truncateLeft drops leading runes, keeping the informative end of a path.
 func truncateLeft(s string, w int) string {
 	if w <= 0 {
@@ -47,162 +25,219 @@ func truncateLeft(s string, w int) string {
 	return "…" + string(r[len(r)-(w-1):])
 }
 
-// Row layout: "▸ [x] BADGE    image  1.2.3 → 1.2.9". The fixed columns are
-// budgeted first and the image name absorbs whatever is left, so a long
-// registry reference truncates instead of wrapping the list out of alignment.
-const rowFixed = 2 + 3 + 1 + badgeWidth + 1 // marker + checkbox + gap + badge + gap
+// Row columns, e.g.
+//
+//	● web           nginx             1.25.3 → 1.27.2           minor   ‹+2› cap minor
+//
+// The fixed columns are budgeted first. The image name absorbs what is left
+// before the version delta is touched, so a long registry reference truncates
+// instead of pushing the list out of alignment.
+const (
+	rowSvcW     = 14 // service names, comma-joined when several share the image
+	rowSvcNarrW = 10 // narrow terminals: keep some room for the image
+	rowImgW     = 18
+	rowMinImgW  = 6
+	rowLevelW   = 6  // fits "digest", the longest level word
+	rowBadgeW   = rowLevelW + 2 // the level chip: a space each side of the word
+	rowDeltaW   = 20 // a typical "v2.11.14 → v3.1.7"; longer deltas shrink
+	rowTextW    = 40 // unreadable / no-target / error texts may be wider
+	// rowRoomyW is the width from which columns are set two spaces apart. One
+	// space is all a narrow list can afford; two is what lets the eye run down
+	// a column instead of along a row.
+	rowRoomyW = 70
+	// Widest trailer, "‹+2› cap minor". Budgeted for every row (see RowLine).
+	rowTrailerW = 14
+)
+
+// rowCols are the column widths the list measured over its rows, so every
+// column is as wide as its widest entry rather than a guess. Zero means "use
+// the default".
+type rowCols struct{ svc, img, delta int }
 
 // RowLine renders one update as a single line no wider than width.
 func (t Theme) RowLine(r Row, cursor bool, width int) string {
+	return t.rowLine(r, cursor, width, rowCols{})
+}
+
+func (t Theme) rowLine(r Row, cursor bool, width int, cols rowCols) string {
 	w := clampWidth(width)
-
-	marker := "  "
-	if cursor {
-		marker = "▸ "
-	}
-
-	box := "[ ]"
-	if r.Selected {
-		box = "[x]"
-	}
-	if r.NoTarget {
-		box = "[-]" // not selectable: no release at the current target
-	}
-	if r.Update.IsUnreadable() {
-		box = "[!]" // not selectable either, but for a reason the user can act on
-	}
-	switch r.State {
-	case RowApplied:
-		box = " ✓ "
-	case RowFailed:
-		box = " ✗ "
-	}
-
-	// Failed rows replace the version delta with the reason: the only place the
-	// user can see why an apply did not take. The alternative-level count is
-	// taken once here: both halves of the tail need it and it walks the tags.
 	other := r.otherTargets()
-	tailPlain := rowTailPlain(r, other)
-	if r.State == RowFailed && r.Err != nil {
-		tailPlain = r.Err.Error()
-	}
 
-	namePlain := r.Update.FullImageName
-	if namePlain == "" {
-		namePlain = r.Update.ImageName
-	}
+	// Rows whose delta column carries a reason rather than a version delta.
+	special := r.Update.IsUnreadable() || r.NoTarget || (r.State == RowFailed && r.Err != nil)
 
-	remaining := max(w-rowFixed, 1)
-	nameBudget, tailBudget := remaining, 0
-	if remaining >= 12 && tailPlain != "" {
-		tailBudget = min(utf8.RuneCountInString(tailPlain), remaining-8)
-		nameBudget = remaining - tailBudget - 1
-	}
+	mark, markStyle := t.rowMark(r)
 
-	nameStyle := lipgloss.NewStyle().Foreground(t.Text)
-	boxStyle := lipgloss.NewStyle().Foreground(t.Accent)
-	if r.Update.IsUnreadable() {
-		// Kept legible rather than dimmed away with the rows that merely have
-		// nothing at this target: this one is asking to be dealt with.
-		nameStyle = lipgloss.NewStyle().Foreground(t.Text)
-		boxStyle = lipgloss.NewStyle().Foreground(t.Unreadable)
+	svcPlain := strings.Join(r.Update.Services, ",")
+	if svcPlain == "" {
+		svcPlain = r.Update.ImageName
+	}
+	svcW := rowSvcW
+	if cols.svc > 0 {
+		svcW = cols.svc
+	}
+	if w < 70 {
+		svcW = min(svcW, rowSvcNarrW)
+	}
+	svcStyle := lipgloss.NewStyle().Foreground(t.Text)
+	if r.Selected {
+		// A ticked row has to read as ticked from across the screen, not only
+		// by its one-column mark.
+		svcStyle = svcStyle.Foreground(t.Accent).Bold(true)
 	}
 	if r.NoTarget {
-		// Nothing to apply at the current target, so the row reads as unavailable
+		// Nothing to apply at the current target: the row reads as unavailable
 		// rather than as an update the user forgot to tick.
-		nameStyle = t.dim()
-		boxStyle = t.dim()
+		svcStyle = t.dim()
 	}
 	switch r.State {
 	case RowApplied:
-		nameStyle = t.dim().Strikethrough(true)
-		boxStyle = lipgloss.NewStyle().Foreground(t.Success)
+		svcStyle = t.dim().Strikethrough(true)
 	case RowFailed:
-		nameStyle = t.dim()
-		boxStyle = lipgloss.NewStyle().Foreground(t.Error)
+		svcStyle = t.dim()
 	}
 
-	name := truncatePlain(namePlain, nameBudget)
+	gap := " "
+	if w >= rowRoomyW {
+		gap = "  "
+	}
+
+	// Trailer: how many other versions exist, and the saved cap. The count is
+	// left off special rows, where it would read as a second reason.
+	var trailerParts []string
+	if other > 0 && !special {
+		trailerParts = append(trailerParts, t.dim().Render(fmt.Sprintf("‹+%d›", other)))
+	}
+	if r.Pin != "" {
+		trailerParts = append(trailerParts, t.dim().Render("cap "+strings.ToLower(r.Pin.String())))
+	}
+	trailer := strings.Join(trailerParts, " ")
+	trailerW := lipgloss.Width(trailer)
+
+	// Mark and its space, service, gap, image, gap, delta, gap, level, gap,
+	// trailer: everything that is not image or delta. The trailer is budgeted at
+	// its widest, not its own width, so the image column does not jitter between
+	// rows that have a count or cap and rows that do not.
+	avail := w - (2 + rowBadgeW + 1 + svcW + 3*len(gap) + rowTrailerW)
+
+	// The delta column has one width for every row, so the level column lines up.
+	// Special rows get a wider column: their reason is text, not a version.
+	deltaW := rowDeltaW
+	if cols.delta > 0 {
+		deltaW = cols.delta
+	}
+	if special {
+		// The reason takes whatever the image column leaves, so the image stays
+		// in line with the rows above it.
+		deltaW = max(min(rowTextW, avail-min(imgWantFor(cols), avail/2)), 8)
+	}
+	if avail-deltaW < rowMinImgW {
+		deltaW = max(avail-rowMinImgW, 1)
+	}
+	imgWant := rowImgW
+	if cols.img > 0 {
+		imgWant = cols.img
+	}
+	imgW := max(min(imgWant, avail-deltaW), 1)
+
+	svc := svcStyle.Render(padRight(truncatePlain(svcPlain, svcW), svcW))
+	image := t.dim().Render(padRight(truncatePlain(displayImage(r.Update.ImageName), imgW), imgW))
+
+	var delta string
+	switch {
+	case r.State == RowFailed && r.Err != nil:
+		delta = lipgloss.NewStyle().Foreground(t.Error).Render(truncatePlain(r.Err.Error(), deltaW))
+	case r.Update.IsUnreadable():
+		delta = lipgloss.NewStyle().Foreground(t.Unreadable).Render(truncatePlain(rowSpecialText(r), deltaW))
+	case r.NoTarget:
+		delta = t.dim().Italic(true).Render(truncatePlain(rowSpecialText(r), deltaW))
+	default:
+		delta = t.rowDeltaCell(r, deltaW)
+	}
+	deltaPad := max(deltaW-lipgloss.Width(delta), 0)
+
+	// The level is a coloured chip at the front of the row, so the eye finds
+	// every major before reading a single name. Rows with a reason instead of a
+	// version keep the column blank.
+	badge := strings.Repeat(" ", rowBadgeW)
+	if !special {
+		badge = t.levelChip(r.Level)
+	}
+
 	var b strings.Builder
-	b.WriteString(t.accent().Render(marker))
-	b.WriteString(boxStyle.Render(box))
+	b.WriteString(markStyle.Render(mark))
 	b.WriteByte(' ')
-	b.WriteString(t.Badge(r.Level))
+	b.WriteString(badge)
 	b.WriteByte(' ')
-	if tailBudget > 0 {
-		b.WriteString(nameStyle.Render(padRight(name, nameBudget)))
-		b.WriteByte(' ')
-		b.WriteString(t.rowTail(r, tailPlain, other, tailBudget))
-	} else {
-		b.WriteString(nameStyle.Render(name))
+	b.WriteString(svc)
+	b.WriteString(gap)
+	b.WriteString(image)
+	b.WriteString(gap)
+	b.WriteString(delta)
+	if trailerW > 0 {
+		b.WriteString(strings.Repeat(" ", deltaPad))
+		b.WriteString(gap)
+		b.WriteString(trailer)
 	}
 
-	line := fit(b.String(), w)
-	if cursor {
-		// Background only — padding to the full width would emit trailing
-		// spaces that show up as stray blanks when colour is unavailable.
-		line = t.highlight().Render(line)
-	}
-	return line
+	return t.bar(fit(b.String(), w), w, cursor)
 }
 
-// rowTailPlain is the unstyled right-hand column, used for width budgeting and
-// as the single definition of what that column says.
-func rowTailPlain(r Row, other int) string {
-	// The reason rather than the sentence: this column is one line wide, and the
-	// sentence is what the detail pane and the sidebar are for.
+// rowMark is the one-column status glyph. Applied and failed outrank the rest:
+// they are the outcome of an action the user already took.
+func (t Theme) rowMark(r Row) (string, lipgloss.Style) {
+	switch {
+	case r.State == RowApplied:
+		return "✓", lipgloss.NewStyle().Foreground(t.Success)
+	case r.State == RowFailed:
+		return "✗", lipgloss.NewStyle().Foreground(t.Error)
+	case r.Update.IsUnreadable():
+		return "!", lipgloss.NewStyle().Foreground(t.Unreadable)
+	case r.NoTarget:
+		return "·", t.dim()
+	case r.Selected:
+		return "✔", t.accent()
+	default:
+		return "○", t.dim()
+	}
+}
+
+// rowSpecialText is the plain reason for rows with no version delta to show.
+func rowSpecialText(r Row) string {
 	if r.Update.IsUnreadable() {
-		return "unreadable · " + r.Update.UnreadableReason + pinMarker(r)
+		return "unreadable · " + r.Update.UnreadableReason
 	}
-	if r.NoTarget {
-		return "no " + targetLabel(r.Target) + " update" + pinMarker(r)
-	}
-	s := plainDelta(rowDelta(r))
-	if other > 0 {
-		// Without this, a row pointing at 2.9.4 looks like the only version `T`
-		// could offer.
-		s += fmt.Sprintf(" (+%d)", other)
-	}
-	return s + pinMarker(r)
+	return "no " + targetLabel(r.Target) + " update"
 }
 
-// pinMarker is how a saved cap shows on the row. It spells the level out: which
-// level was saved is the whole point of the pin.
-func pinMarker(r Row) string {
-	if r.Pin == "" {
-		return ""
-	}
-	return fmt.Sprintf(" [pin %s]", r.Pin)
-}
-
-// rowTail is the right-hand column: the version delta, or the error on a row
-// whose apply failed.
-func (t Theme) rowTail(r Row, tailPlain string, other, budget int) string {
-	if r.State == RowFailed && r.Err != nil {
-		return lipgloss.NewStyle().Foreground(t.Error).Render(truncatePlain(tailPlain, budget))
-	}
-	if r.Update.IsUnreadable() {
-		return lipgloss.NewStyle().Foreground(t.Unreadable).Render(truncatePlain(tailPlain, budget))
-	}
-	if r.NoTarget {
-		return t.dim().Italic(true).Render(truncatePlain(tailPlain, budget))
-	}
-
+// rowDeltaCell is the version delta shrunk to width. When even the trimmed form
+// does not fit, only the destination is shown: that is where the row is going.
+func (t Theme) rowDeltaCell(r Row, width int) string {
 	current, latest := rowDelta(r)
 	full := t.VersionDelta(current, latest, r.Level)
-	if other > 0 {
-		full += t.dim().Render(fmt.Sprintf(" (+%d)", other))
-	}
-	if p := pinMarker(r); p != "" {
-		full += lipgloss.NewStyle().Foreground(t.Accent).Render(p)
-	}
-	if lipgloss.Width(full) <= budget {
+	if lipgloss.Width(full) <= width {
 		return full
 	}
-	// Too narrow for both versions: show where we are going, not where we were.
 	return lipgloss.NewStyle().
 		Foreground(t.LevelColor(r.Level)).
-		Render(truncatePlain(latest, budget))
+		Render(truncatePlain(latest, width))
+}
+
+// bar paints a line as the cursor bar: padded to the full width, with the
+// highlight background re-opened after every inner reset so it does not stop at
+// the first coloured segment. Without a colour profile there is no background to
+// paint, so the line is returned as it is.
+func (t Theme) bar(s string, w int, on bool) string {
+	if !on {
+		return s
+	}
+	s = padDisplay(s, w)
+	const reset = "\x1b[0m"
+	open := strings.SplitN(t.highlight().Render("\x00"), "\x00", 2)[0]
+	if open == "" {
+		return s
+	}
+	return open + strings.ReplaceAll(s, reset, reset+open) + reset
 }
 
 // rowDelta is what the version column compares. A pin keeps its tag — that is
@@ -225,4 +260,47 @@ func plainDelta(current, latest string) string {
 	default:
 		return current + " → " + latest
 	}
+}
+
+// measureCols sizes the list's columns to the rows it shows, capped so one
+// long registry path cannot push everything else off the screen.
+func measureCols(rows []Row, idx []int) rowCols {
+	c := rowCols{svc: 6, img: 6, delta: 9}
+	for _, i := range idx {
+		r := rows[i]
+		svc := strings.Join(r.Update.Services, ",")
+		if svc == "" {
+			svc = r.Update.ImageName
+		}
+		c.svc = max(c.svc, utf8.RuneCountInString(svc))
+		c.img = max(c.img, utf8.RuneCountInString(displayImage(r.Update.ImageName)))
+		if !r.Update.IsUnreadable() && !r.NoTarget {
+			c.delta = max(c.delta, utf8.RuneCountInString(plainDelta(rowDelta(r))))
+		}
+	}
+	c.svc = min(c.svc, 24)
+	c.img = min(c.img, 40)
+	c.delta = min(c.delta, 32)
+	return c
+}
+
+func imgWantFor(cols rowCols) int {
+	if cols.img > 0 {
+		return cols.img
+	}
+	return rowImgW
+}
+
+// levelChip is the level as a fixed-width chip: dark text on the level colour,
+// the same width for every level so the columns after it line up.
+func (t Theme) levelChip(level policy.Level) string {
+	label := badgeLabel(level)
+	if label == "" {
+		label = "-"
+	}
+	return lipgloss.NewStyle().
+		Foreground(lipgloss.Color("235")).
+		Background(t.LevelColor(level)).
+		Bold(true).
+		Render(" " + padRight(truncatePlain(label, rowLevelW), rowLevelW) + " ")
 }

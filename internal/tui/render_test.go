@@ -44,10 +44,6 @@ var ansiEscape = regexp.MustCompile("\x1b\\[[0-9;]*m")
 
 func plain(s string) string { return ansiEscape.ReplaceAllString(s, "") }
 
-// helpBindings is the real key map, so the footer assertions break if a binding
-// is added without a help string.
-var helpBindings = DefaultKeyMap().Bindings()
-
 // withColor forces a colour profile for the duration of a test. `go test` is
 // not attached to a TTY, so lipgloss otherwise strips every escape sequence and
 // the colour-placement assertions would be vacuous.
@@ -83,17 +79,6 @@ func TestVersionDeltaPlainForms(t *testing.T) {
 	assert.Equal(t, "v1.2.3 → v1.3.0", plain(th.VersionDelta("v1.2.3", "v1.3.0", "minor")))
 	assert.Equal(t, "latest", plain(th.VersionDelta("", "latest", "digest")))
 	assert.Equal(t, "1.0.0", plain(th.VersionDelta("1.0.0", "", "")))
-}
-
-func TestBadgeHasStableVisibleWidth(t *testing.T) {
-	withColor(t)
-	th := DefaultTheme()
-
-	for _, level := range []policy.Level{"major", "minor", "patch", "digest", "", "nonsense-level"} {
-		assert.Equal(t, badgeWidth, lipgloss.Width(th.Badge(level)), "level %q", level)
-		assert.Equal(t, badgeWidth, len([]rune(plain(th.Badge(level)))), "level %q", level)
-	}
-	assert.Equal(t, " MAJOR  ", plain(th.Badge("major")))
 }
 
 func sampleRow() Row {
@@ -152,23 +137,44 @@ func TestRowLineContent(t *testing.T) {
 
 	th := DefaultTheme()
 
+	// The leading mark is the state: ○ for an untouched update, ● once ticked.
 	r := sampleRow()
-	assert.Contains(t, plain(th.RowLine(r, false, 100)), "[ ]")
+	out := plain(th.RowLine(r, false, 100))
+	assert.True(t, strings.HasPrefix(out, "○ "), "unticked row: %q", out)
+	assert.Contains(t, out, "nginx")
+	assert.Contains(t, out, "1.2.3 → 1.2.9")
+	assert.Contains(t, out, " PATCH ", "the level is a chip at the front of the row")
+
 	r.Selected = true
-	assert.Contains(t, plain(th.RowLine(r, false, 100)), "[x]")
+	assert.True(t, strings.HasPrefix(plain(th.RowLine(r, false, 100)), "✔ "))
 
 	r.State = RowApplied
-	assert.Contains(t, plain(th.RowLine(r, false, 100)), "✓")
+	assert.True(t, strings.HasPrefix(plain(th.RowLine(r, false, 100)), "✓ "))
 
 	r.State = RowFailed
 	r.Err = errors.New("boom")
-	out := plain(th.RowLine(r, false, 100))
-	assert.Contains(t, out, "✗")
+	out = plain(th.RowLine(r, false, 100))
+	assert.True(t, strings.HasPrefix(out, "✗ "))
 	assert.Contains(t, out, "boom")
 
-	// The cursor marker only appears on the highlighted row.
-	assert.Contains(t, plain(th.RowLine(sampleRow(), true, 100)), "▸")
-	assert.NotContains(t, plain(th.RowLine(sampleRow(), false, 100)), "▸")
+	// The cursor is a background, not a glyph: the same text with or without it,
+	// so nothing marks the row on a terminal with no colour.
+	assert.Equal(t, plain(th.RowLine(sampleRow(), false, 100)), strings.TrimRight(plain(th.RowLine(sampleRow(), true, 100)), " "))
+	assert.NotContains(t, plain(th.RowLine(sampleRow(), true, 100)), "▸")
+}
+
+func TestRowLineDockerHubLibraryPrefixIsDropped(t *testing.T) {
+	t.Parallel()
+
+	th := DefaultTheme()
+	r := sampleRow()
+	r.Update.ImageName = "library/redis"
+	r.Update.FullImageName = "docker.io/library/redis:1.2.3"
+	r.Update.Services = []string{"cache"}
+
+	out := plain(th.RowLine(r, false, 120))
+	assert.Contains(t, out, "redis")
+	assert.NotContains(t, out, "library/")
 }
 
 // targetRow is an image with a release at every level, the case the target
@@ -201,17 +207,17 @@ func TestRowLineShowsSelectedTargetAndHintsOthers(t *testing.T) {
 	assert.Contains(t, out, "MAJOR")
 	assert.Contains(t, out, "v2.9.3 → 3.7.8")
 	// Two other levels exist for this image, which is the only hint the user has
-	// that T would do anything here.
-	assert.Contains(t, out, "(+2)")
+	// that s/t would do anything here.
+	assert.Contains(t, out, "‹+2›")
 
-	// Pointed at its patch release, the badge must follow the SELECTED tag.
+	// Pointed at its patch release, the level follows the SELECTED tag.
 	var m Model
 	m.retarget(&r, TargetPatch)
 	patch := plain(th.RowLine(r, false, 120))
 	assert.Contains(t, patch, "PATCH")
 	assert.NotContains(t, patch, "MAJOR")
 	assert.Contains(t, patch, "v2.9.3 → 2.9.4")
-	assert.Contains(t, patch, "(+2)")
+	assert.Contains(t, patch, "‹+2›")
 }
 
 func TestRowLineNoTargetIsInert(t *testing.T) {
@@ -228,7 +234,7 @@ func TestRowLineNoTargetIsInert(t *testing.T) {
 	require.True(t, r.NoTarget)
 
 	out := plain(th.RowLine(r, false, 120))
-	assert.Contains(t, out, "[-]", "an unavailable row must not look tickable")
+	assert.True(t, strings.HasPrefix(out, "· "), "an unavailable row must not look tickable: %q", out)
 	assert.Contains(t, out, "no patch update")
 	// The tag it used to point at must not be advertised any more.
 	assert.NotContains(t, out, "3.7.8")
@@ -240,23 +246,27 @@ func TestRenderersSurviveDegenerateWidths(t *testing.T) {
 	r := sampleRow()
 
 	for _, w := range []int{-100, -1, 0, 1, 2, 7, 19, 20} {
+		m := newTestModel()
+		m.width = w
+
 		require.NotPanics(t, func() {
-			th.Title(w)
-			th.FileHeader("some/deeply/nested/path/docker-compose.yml", 3, 5, w)
+			m.headerLines()
+			m.footerLines()
 			th.RowLine(r, true, w)
-			th.Help(helpBindings, w)
 			th.Empty("no updates found", w)
 		}, "width %d", w)
 
 		limit := clampWidth(w)
 		for name, out := range map[string]string{
-			"title":  th.Title(w),
-			"header": th.FileHeader("some/deeply/nested/path/docker-compose.yml", 3, 5, w),
-			"help":   th.Help(helpBindings, w),
-			"empty":  th.Empty("no updates found", w),
+			"row":   th.RowLine(r, true, w),
+			"empty": th.Empty("no updates found", w),
 		} {
 			assert.LessOrEqual(t, lipgloss.Width(out), limit, "%s at width %d", name, w)
 			assert.NotContains(t, out, "\n", "%s must stay on one line", name)
+		}
+		// The top and bottom chrome are line lists now, not one string each.
+		for i, line := range append(m.headerLines(), m.footerLines()...) {
+			assert.LessOrEqual(t, lipgloss.Width(line), limit, "chrome line %d at width %d", i, w)
 		}
 	}
 }
@@ -272,15 +282,6 @@ func TestStatusContent(t *testing.T) {
 	assert.Equal(t, "• scanning", plain(th.Status(StatusInfo, "scanning")))
 }
 
-func TestFileHeaderShowsCounts(t *testing.T) {
-	t.Parallel()
-
-	th := DefaultTheme()
-	assert.Equal(t,
-		"tests/docker-compose.yml (3 of 5)",
-		plain(th.FileHeader("tests/docker-compose.yml", 3, 5, 80)))
-}
-
 func TestNoTrailingWhitespaceOnSingleLineRenderers(t *testing.T) {
 	t.Parallel()
 
@@ -288,9 +289,7 @@ func TestNoTrailingWhitespaceOnSingleLineRenderers(t *testing.T) {
 	r := sampleRow()
 
 	for name, out := range map[string]string{
-		"header": th.FileHeader("tests/docker-compose.yml", 1, 2, 80),
 		"row":    th.RowLine(r, false, 80),
-		"help":   th.Help(helpBindings, 80),
 		"status": th.Status(StatusInfo, "hi"),
 	} {
 		assert.Equal(t, plain(out), strings.TrimRight(plain(out), " "), "%s has trailing whitespace", name)
@@ -303,15 +302,15 @@ func TestRowLineMarksAPinnedImage(t *testing.T) {
 	th := DefaultTheme()
 
 	r := targetRow()
-	assert.NotContains(t, plain(th.RowLine(r, false, 120)), "pin",
+	assert.NotContains(t, plain(th.RowLine(r, false, 120)), "cap",
 		"an image with no saved cap must carry no marker")
 
 	r.Pin = policy.LevelMinor
 	out := plain(th.RowLine(r, false, 120))
-	assert.Contains(t, out, "[pin minor]")
+	assert.Contains(t, out, "cap minor")
 	// The marker sits beside the existing hints rather than replacing them.
 	assert.Contains(t, out, "v2.9.3 → 3.7.8")
-	assert.Contains(t, out, "(+2)")
+	assert.Contains(t, out, "‹+2›")
 
 	// A row with nothing at its target still says what was pinned: the cap is
 	// the likeliest reason it has nowhere to go.
@@ -320,7 +319,7 @@ func TestRowLineMarksAPinnedImage(t *testing.T) {
 	var m Model
 	m.retarget(&nt, TargetPatch)
 	nt.Pin = policy.LevelPatch
-	assert.Contains(t, plain(th.RowLine(nt, false, 120)), "[pin patch]")
+	assert.Contains(t, plain(th.RowLine(nt, false, 120)), "cap patch")
 }
 
 // A styled line is several runes wider than it is columns wide, so measuring it
@@ -338,18 +337,18 @@ func TestPaneColumnsLineUpRegardlessOfStyling(t *testing.T) {
 			levelEvent("redis", "7.0.0", "7.0.5", "7.2.0", "8.10"),
 		)
 		m.width, m.height = width, 20
-		m = feed(t, m, keyMsg("j"), keyMsg("j"))
+		m = feed(t, m, keyMsg("j"))
 
 		require.NotZero(t, sidebarWidth(width), "width %d should draw two columns", width)
 
 		lines := strings.Split(m.paneView(), "\n")
 		require.Greater(t, len(lines), 3)
 
-		// Where the second box has to start, computed rather than discovered: the
-		// left box's content, its frame, and the gutter between them. Counted in
+		// Where the panel has to start, computed rather than discovered: the
+		// list's margin, its content, and the gutter between the two. Counted in
 		// runes because a box-drawing glyph is three bytes and one column, so a
 		// byte offset would report a frame that never moved as ragged.
-		want := m.listWidth() + boxChrome + sidebarGutter
+		want := 1 + m.listWidth() + sidebarGutter
 
 		for i, line := range lines {
 			runes := []rune(plainText(line))
@@ -368,7 +367,7 @@ func TestSidebarValuesUseLevelBadges(t *testing.T) {
 	t.Parallel()
 
 	m, _ := sidebarModel(t)
-	m = feed(t, m, keyMsg("tab"), keyMsg("j"), keyMsg("+")) // cap -> patch
+	m = feed(t, m, keyMsg("enter"), keyMsg("j"), keyMsg("l")) // cap -> patch
 
 	side := strings.Join(m.sidebarLines(sidebarWidth(m.width)-boxChrome, 20), "\n")
 
@@ -376,27 +375,26 @@ func TestSidebarValuesUseLevelBadges(t *testing.T) {
 	assert.NotContains(t, plainText(side), "never above patch",
 		"the level belongs in the badge, not repeated as plain text")
 
-	// Tight rather than the list's fixed-width chip: nothing lines up after a
-	// badge here, so the padding would only open a gap before the closing
-	// chevron. Measured, because the padded chip is a prefix-plus-space away
-	// from the tight one and a substring check cannot tell them apart.
-	assert.Less(t, lipgloss.Width(m.theme.BadgeTight("patch")), badgeWidth)
+	// The chip is its word and one space either side: nothing lines up after a
+	// badge here, so padding would only open a gap before the closing chevron.
+	assert.Equal(t, len(" PATCH "), lipgloss.Width(m.theme.BadgeTight("patch")))
 }
 
-// Colour alone is invisible on a terminal told not to use any, so the focused
-// box changes weight too. Both borders are one cell wide, so nothing moves.
-func TestFocusedBoxIsDrawnHeavierThanTheUnfocusedOne(t *testing.T) {
-	t.Parallel()
-
+// Boxes use rounded borders only, so focus is carried by colour alone: the
+// focused box takes the accent, the other a quiet grey. The shape and width must
+// not change with focus, or the two columns would move when the keyboard does.
+func TestFocusedBoxDiffersOnlyInColour(t *testing.T) {
+	withColor(t)
 	th := DefaultTheme()
 
 	focused := th.Box([]string{"x"}, 10, 1, true)
 	unfocused := th.Box([]string{"x"}, 10, 1, false)
 
-	assert.NotEqual(t, plainText(unfocused[0]), plainText(focused[0]),
-		"the two states must be distinguishable without colour")
-	assert.Contains(t, plainText(focused[0]), "┏")
-	assert.Contains(t, plainText(unfocused[0]), "╭")
+	assert.Equal(t, plainText(unfocused[0]), plainText(focused[0]),
+		"the border shape is the same in both states")
+	assert.Contains(t, plainText(focused[0]), "╭")
+	assert.NotContains(t, plainText(focused[0]), "┏", "no heavy border any more")
+	assert.NotEqual(t, focused[0], unfocused[0], "focus has to show as colour")
 
 	require.Len(t, focused, len(unfocused))
 	for i := range focused {
@@ -411,19 +409,18 @@ func TestSidebarKeepsItsFieldsWhenSpaceRunsOut(t *testing.T) {
 	t.Parallel()
 
 	m, _ := sidebarModel(t)
-	m = feed(t, m, keyMsg("tab"), keyMsg("j"), keyMsg("+")) // a cap, so all four lines exist
+	m = feed(t, m, keyMsg("enter"), keyMsg("j"), keyMsg("l")) // a cap, so all four lines exist
 
 	width := sidebarWidth(m.width) - boxChrome
 
 	full := plainText(strings.Join(m.sidebarLines(width, 20), "\n"))
-	require.Contains(t, full, "now ", "the path line is there when there is room")
+	require.Contains(t, full, "file   ", "the file line is there when there is room")
 
 	tight := plainText(strings.Join(m.sidebarLines(width, 4), "\n"))
-	assert.Contains(t, tight, "library/traefik")
-	assert.Contains(t, tight, "target")
+	assert.Contains(t, tight, "traefik")
 	assert.Contains(t, tight, "cap")
 	assert.Contains(t, tight, "save to")
-	assert.NotContains(t, tight, "now ", "context is what gives way, not the fields")
+	assert.NotContains(t, tight, "versions", "context is what gives way, not the fields")
 }
 
 // The chevrons say a value can be stepped, so the path is dropped rather than
@@ -432,7 +429,7 @@ func TestSidebarScopeDropsThePathRatherThanTheChevron(t *testing.T) {
 	t.Parallel()
 
 	m, _ := sidebarModel(t)
-	m = feed(t, m, keyMsg("tab"), keyMsg("j"), keyMsg("+"))
+	m = feed(t, m, keyMsg("enter"), keyMsg("j"), keyMsg("l"))
 
 	// From the narrowest column the layout can actually produce upwards: the
 	// sidebar is only drawn at all past sidebarMinTotal, and fit refuses to

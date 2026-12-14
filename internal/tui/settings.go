@@ -143,7 +143,7 @@ func (m *Model) refreshPins() {
 		r.Pin = m.capFor(r.Update.ImageName)
 
 		// The cap binds the selection too: a row left aimed above its own cap
-		// would let `A` write the version the user just forbade.
+		// would let `a` write the version the user just forbade.
 		r.Update.Cap = r.Pin
 		if r.Pin != "" && !r.Update.Cap.Allows(r.Target) {
 			m.retarget(r, Target(r.Pin))

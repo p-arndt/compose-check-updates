@@ -37,7 +37,7 @@ func (m Model) cursorGroup() string {
 	return m.nodes[n].key
 }
 
-// toggleGroup folds or unfolds one node of the tree, at any depth. Rebuilding
+// toggleGroup folds or unfolds one file's group. Rebuilding
 // on the current cursor key is what moves the cursor up onto the header when
 // the row it was sitting on has just been folded away.
 func (m *Model) toggleGroup(key string) {
@@ -52,19 +52,6 @@ func (m *Model) toggleGroup(key string) {
 	m.syncScroll()
 }
 
-// setAllCollapsed folds or unfolds every node at every depth at once, directory
-// levels included, so collapsing all leaves just the roots.
-func (m *Model) setAllCollapsed(v bool) {
-	if m.collapsed == nil {
-		m.collapsed = make(map[string]bool)
-	}
-	for _, n := range m.nodes {
-		m.collapsed[n.key] = v
-	}
-	m.rebuild(m.cursorKey())
-	m.syncScroll()
-}
-
 func (m *Model) moveCursor(delta int) {
 	if len(m.entries) == 0 {
 		return
@@ -74,50 +61,89 @@ func (m *Model) moveCursor(delta int) {
 	m.syncScroll()
 }
 
-// displayIndex maps a visible-row index to its line in the rendered list, or -1
-// when the row's group is collapsed and it is not on screen at all.
-func (m Model) displayIndex(vi int) int {
-	if vi < 0 || vi >= len(m.visible) {
+// lineBlank marks a display line that holds no entry.
+const lineBlank = -1
+
+// layoutLines lays the entries out as display lines, with a blank line ahead of
+// every group but the first. Two folded groups in a row stay together: a blank
+// between bare headers would double-space a list that was folded to be short.
+func (m *Model) layoutLines() {
+	m.lines = m.lines[:0]
+	for i, e := range m.entries {
+		if e.kind == entryHeader && i > 0 && m.entries[i-1].kind == entryRow {
+			m.lines = append(m.lines, lineBlank)
+		}
+		m.lines = append(m.lines, i)
+	}
+}
+
+// lineOf is the display line an entry is drawn on, or -1 for an index that is
+// not in the list.
+func (m Model) lineOf(entryIdx int) int {
+	if entryIdx < 0 || entryIdx >= len(m.entries) {
 		return -1
 	}
-	ri := m.visible[vi]
-	for i, e := range m.entries {
-		if e.kind == entryRow && e.row == ri {
-			return i
+	// Lines are sorted by entry index with at most one blank per entry, so the
+	// entry sits at its own index or up to that many lines further down.
+	for l := entryIdx; l < len(m.lines); l++ {
+		if m.lines[l] == entryIdx {
+			return l
 		}
 	}
 	return -1
 }
 
-// displayCount is how many lines the list renders. Since headers became entries
-// this is simply their count — no header arithmetic on top of the row count.
-func (m Model) displayCount() int { return len(m.entries) }
+// pageCursor moves the cursor a screenful of display lines, not of entries: the
+// blank lines between groups take room too, and a page counted in entries
+// would jump past rows that were never on screen.
+func (m *Model) pageCursor(dir int) {
+	if len(m.entries) == 0 {
+		return
+	}
+	line := m.lineOf(m.cursor)
+	target := min(max(line+dir*m.listHeight(), 0), len(m.lines)-1)
+	// A blank line holds nothing to stand on. The page stops one line short of
+	// it, so nothing scrolls past unseen — unless that is where the cursor
+	// already is, and then it steps over. A blank is never the first or the
+	// last line, so both neighbours exist.
+	if m.lines[target] == lineBlank {
+		if target-dir != line {
+			target -= dir
+		} else {
+			target += dir
+		}
+	}
+	m.cursor = m.lines[target]
+	m.clampCursor()
+	m.syncScroll()
+}
 
 // syncScroll nudges the window just far enough to keep the cursor on screen,
 // rather than recentring, so paging feels like a terminal pager.
 func (m *Model) syncScroll() {
 	h := m.listHeight()
-	total := len(m.entries)
+	total := len(m.lines)
 
 	if total <= h {
 		m.offset = 0
 		return
 	}
 
-	ci := min(max(m.cursor, 0), total-1)
+	ci := min(max(m.cursor, 0), len(m.entries)-1)
+	line := m.lineOf(ci)
 
 	// The file header above the cursor row should stay visible together with it,
 	// so a row never appears detached from the file it belongs to.
-	top := ci
+	top := line
 	if ci > 0 && m.entries[ci].kind == entryRow && m.entries[ci-1].kind == entryHeader {
-		top = ci - 1
+		top = line - 1
 	}
 
 	if top < m.offset {
 		m.offset = top
 	}
-	if ci >= m.offset+h {
-		m.offset = ci - h + 1
+	if line >= m.offset+h {
+		m.offset = line - h + 1
 	}
 	m.offset = max(min(m.offset, total-h), 0)
 }

@@ -10,7 +10,8 @@ import (
 
 // The whole point of the stacked layout: at a width with no room for a second
 // column the fields are still on screen, so the settings behind them are still
-// reachable.
+// reachable. The target has no line of its own here; the candidates line carries
+// it, with the chosen level marked.
 func TestStackedSidebarIsDrawnBelowTheList(t *testing.T) {
 	t.Parallel()
 
@@ -19,7 +20,7 @@ func TestStackedSidebarIsDrawnBelowTheList(t *testing.T) {
 	require.Equal(t, sidebarStacked, m.sidebarPlacement())
 
 	view := plainText(m.View())
-	assert.Contains(t, view, "target", "the target field must survive the narrow layout")
+	assert.Contains(t, view, "◉", "the chosen release must show on the candidates line")
 	assert.Contains(t, view, "cap", "the cap field must survive the narrow layout")
 }
 
@@ -58,7 +59,7 @@ func TestCapIsSettableFromTheStackedSidebar(t *testing.T) {
 	m.width, m.height = sidebarMinTotal-1, 30
 	require.Equal(t, sidebarStacked, m.sidebarPlacement())
 
-	m = feed(t, m, keyMsg("tab"))
+	m = feed(t, m, keyMsg("enter"))
 	require.Equal(t, focusSide, m.focus)
 
 	before := m.currentRow().Pin

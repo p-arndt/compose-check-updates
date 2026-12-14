@@ -21,6 +21,7 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	if delta == 0 {
 		return m, nil
 	}
+	m.touched = true
 	// The wheel scrolls whichever pane is on screen.
 	if m.showNotes {
 		m.notesOffset += delta
@@ -34,14 +35,18 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	m.touched = true
 	if m.phase == phaseRestartPrompt {
 		return m.handleRestartKey(msg)
+	}
+	if m.phase == phaseReview {
+		return m.handleReviewKey(msg)
 	}
 
 	// The help dialog covers the pane, so keys acting on hidden rows are inert and
 	// esc closes the dialog rather than quitting behind it.
 	if m.showHelp {
-		if key.Matches(msg, m.keys.Help) || key.Matches(msg, m.keys.IssuesClose) || key.Matches(msg, m.keys.Quit) {
+		if key.Matches(msg, m.keys.Help) || key.Matches(msg, m.keys.Back) || key.Matches(msg, m.keys.Quit) {
 			m.showHelp = false
 		}
 		return m, nil
@@ -59,15 +64,8 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.handleNotesKey(msg)
 	}
 
-	// The bar and the detail column claim only the keys they need and hand the
-	// rest back to the list: a user who tabs across, changes a level and then
-	// presses `j` means to move down the list.
-	if m.focus == focusBar {
-		if handled, model, cmd := m.handleBarKey(msg); handled {
-			return model, cmd
-		}
-	}
-
+	// The detail column claims only the keys it needs and hands the rest back
+	// to the list.
 	if m.focus == focusSide {
 		if handled, model, cmd := m.handleSideKey(msg); handled {
 			return model, cmd
@@ -92,62 +90,52 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m Model) handleListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch {
 	case key.Matches(msg, m.keys.Up):
-		// At the top of the list the only thing further up is the bar, and this is
-		// the reverse of the ↓ that comes back down from it.
-		if m.cursor == 0 {
-			m.enterBar(0)
-			break
-		}
 		m.moveCursor(-1)
 	case key.Matches(msg, m.keys.Down):
 		m.moveCursor(1)
 	case key.Matches(msg, m.keys.PageUp):
-		m.moveCursor(-m.listHeight())
+		m.pageCursor(-1)
 	case key.Matches(msg, m.keys.PageDown):
-		m.moveCursor(m.listHeight())
+		m.pageCursor(1)
 	case key.Matches(msg, m.keys.Home):
 		m.moveCursor(-len(m.entries))
 	case key.Matches(msg, m.keys.End):
 		m.moveCursor(len(m.entries))
 	case key.Matches(msg, m.keys.Toggle):
 		m.toggleCurrent()
-	case key.Matches(msg, m.keys.Bar):
-		m.openBar()
-	case key.Matches(msg, m.keys.ToggleGroup):
+	case key.Matches(msg, m.keys.Details):
+		// A row opens its details; a header has none, so enter folds it.
+		if m.currentRow() != nil {
+			if m.sidebarAvailable() {
+				m.focus = focusSide
+			}
+			break
+		}
 		m.toggleGroup(m.cursorGroup())
-	case key.Matches(msg, m.keys.Collapse):
-		m.collapseOrParent()
-	case key.Matches(msg, m.keys.Expand):
-		// On a header this walks the tree. A row has nothing to expand, so the key
-		// means the one thing to the right of it: its detail column.
-		if m.currentRow() != nil && m.sidebarAvailable() {
-			m.focus = focusSide
+	case key.Matches(msg, m.keys.FilterTab):
+		m.setFilter(Filter(int(msg.String()[0] - '1')))
+	case key.Matches(msg, m.keys.FilterNext):
+		m.setFilter(stepFilter(m.filter, 1))
+	case key.Matches(msg, m.keys.FilterPrev):
+		m.setFilter(stepFilter(m.filter, -1))
+	case key.Matches(msg, m.keys.Left):
+		// On a row ← picks the next smaller bump; on a header it folds.
+		if m.currentRow() != nil {
+			m.cycleRowTarget(-1)
+			break
+		}
+		m.collapseGroup()
+	case key.Matches(msg, m.keys.Right):
+		if m.currentRow() != nil {
+			m.cycleRowTarget(1)
 			break
 		}
 		m.expandOrChild()
-	case key.Matches(msg, m.keys.CollapseAll):
-		m.setAllCollapsed(true)
-	case key.Matches(msg, m.keys.ExpandAll):
-		m.setAllCollapsed(false)
-	case key.Matches(msg, m.keys.SelectAllGlobal):
-		m.setScopeSelected(-1, true)
-	case key.Matches(msg, m.keys.SelectNoneGlobal):
-		m.setScopeSelected(-1, false)
-	case key.Matches(msg, m.keys.SelectAll):
-		m.setScopeSelected(m.cursorNode(), true)
-	case key.Matches(msg, m.keys.SelectNone):
-		m.setScopeSelected(m.cursorNode(), false)
-	case key.Matches(msg, m.keys.Filter):
-		m.cycleFilter()
 	case key.Matches(msg, m.keys.Target):
 		m.cycleTarget()
 	case key.Matches(msg, m.keys.Floating):
 		cmd := m.toggleFloating()
 		return m, cmd
-	case key.Matches(msg, m.keys.Focus):
-		m.advanceFocus()
-	case key.Matches(msg, m.keys.FocusPrev):
-		m.retreatFocus()
 	case key.Matches(msg, m.keys.Issues):
 		m.openIssues()
 	case key.Matches(msg, m.keys.Notes):
@@ -157,37 +145,29 @@ func (m Model) handleListKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.toggleHelp()
 	case key.Matches(msg, m.keys.Apply):
 		return m.handleApply()
-	case key.Matches(msg, m.keys.ApplyRow):
-		return m.handleApplyRow()
 	}
 	return m, nil
 }
 
-// setScopeSelected drives a/n, which pass the cursor's node, and ctrl+a/ctrl+n,
-// which pass -1 for the whole list. Collapse-blind, since folding is display
-// only, and asymmetric about the filter: selecting only adds rows the filter
-// shows, while deselecting sweeps the scope regardless — so `n` can never leave
-// a selected row that no header reports.
-func (m *Model) setScopeSelected(node int, v bool) {
-	verb := "deselected"
+// setFileSelected is space on a file header: tick or clear every row of that
+// file. Collapse-blind, since folding is display only, and asymmetric about the
+// filter: ticking only adds rows the filter shows, while clearing sweeps the
+// whole file — so it can never leave a ticked row that no header reports.
+func (m *Model) setFileSelected(node int, v bool) {
+	if node < 0 || node >= len(m.nodes) {
+		return
+	}
+	verb := "unticked"
+	idxs := m.fileRowsUnfiltered(node)
 	if v {
-		verb = "selected"
-	}
-
-	scope := ""
-	idxs := m.visible
-	if node >= 0 {
-		scope = m.nodes[node].label
-		idxs = m.subtreeRows(node)
-	}
-	if !v {
-		idxs = m.scopeRowsUnfiltered(node)
+		verb = "ticked"
+		idxs = m.nodeRows(node)
 	}
 
 	n := 0
 	for _, ri := range idxs {
 		r := &m.rows[ri]
-		// Only actionable rows can be selected, but anything already selected can be
+		// Only actionable rows can be ticked, but anything already ticked can be
 		// cleared, or a row that lost its target would stay stuck on.
 		if (v && !r.Actionable()) || r.Selected == v {
 			continue
@@ -195,31 +175,15 @@ func (m *Model) setScopeSelected(node int, v bool) {
 		r.Selected = v
 		n++
 	}
-
-	if scope == "" {
-		m.setStatus(StatusInfo, fmt.Sprintf("%s %d update(s)", verb, n))
-		return
-	}
-	m.setStatus(StatusInfo, fmt.Sprintf("%s %d update(s) under %s", verb, n, scope))
+	m.setStatus(StatusInfo, fmt.Sprintf("%s %s in %s", verb, pluralise(n, "update", "updates"), m.relLabel(m.nodes[node].label)))
 }
 
-// scopeRowsUnfiltered is subtreeRows without the filter, so deselection really
-// clears a scope. A node index below zero means every row there is.
-func (m Model) scopeRowsUnfiltered(node int) []int {
-	if node < 0 {
-		idxs := make([]int, len(m.rows))
-		for i := range m.rows {
-			idxs[i] = i
-		}
-		return idxs
-	}
-
-	// A file only has a node when it has a visible row, so the mask names the
-	// same files subtreeFiles would, without building the list first.
-	in := m.subtreeMask(node)
+// fileRowsUnfiltered is nodeRows without the filter, so clearing a file really
+// clears it.
+func (m Model) fileRowsUnfiltered(node int) []int {
 	idxs := make([]int, 0, len(m.rows))
 	for i, r := range m.rows {
-		if n := m.fileNode(r.FilePath()); n >= 0 && in[n] {
+		if m.fileNode(r.FilePath()) == node {
 			idxs = append(idxs, i)
 		}
 	}
@@ -238,7 +202,7 @@ func (m *Model) quit() tea.Cmd {
 // ways out, and quit: every list key would act on a list nobody can see.
 func (m Model) handleIssuesKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch {
-	case key.Matches(msg, m.keys.IssuesClose), key.Matches(msg, m.keys.Issues):
+	case key.Matches(msg, m.keys.Back), key.Matches(msg, m.keys.Issues):
 		m.showIssues = false
 		m.syncScroll()
 	case key.Matches(msg, m.keys.Quit):
@@ -284,22 +248,19 @@ func (m Model) handleRestartKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// handleSideKey reads the keys the sidebar claims while it has the focus. The
-// bool reports whether it consumed the key; anything else falls through to the
-// list, so the sidebar never becomes a mode the user is stuck in.
+// handleSideKey reads the keys the detail column claims while it has the focus:
+// ↑↓ between the fields, ←→ to change the focused one, esc back to the list.
+// space and enter are swallowed — ticking a row or re-opening the column from
+// inside it would be a surprise. Every other key falls through to the list, so
+// the column never becomes a mode: a, s, ? and q keep working from it.
 func (m Model) handleSideKey(msg tea.KeyMsg) (bool, tea.Model, tea.Cmd) {
 	switch {
-	case key.Matches(msg, m.keys.FocusBack), key.Matches(msg, m.keys.FocusPrev):
+	case key.Matches(msg, m.keys.Back):
 		m.focus = focusList
 		return true, m, nil
-	case key.Matches(msg, m.keys.Bar):
-		m.openBar()
-		return true, m, nil
-	// ←/→ step the field's options rather than closing the column; tab/esc is the
-	// way out of every pane anyway.
-	case key.Matches(msg, m.keys.SidePrev):
+	case key.Matches(msg, m.keys.Left):
 		return true, m, m.cycleSideValue(-1)
-	case key.Matches(msg, m.keys.SideNext):
+	case key.Matches(msg, m.keys.Right):
 		return true, m, m.cycleSideValue(1)
 	case key.Matches(msg, m.keys.Up):
 		m.sideField = m.stepField(-1)
@@ -307,10 +268,8 @@ func (m Model) handleSideKey(msg tea.KeyMsg) (bool, tea.Model, tea.Cmd) {
 	case key.Matches(msg, m.keys.Down):
 		m.sideField = m.stepField(1)
 		return true, m, nil
-	case key.Matches(msg, m.keys.ValueNext):
-		return true, m, m.cycleSideValue(1)
-	case key.Matches(msg, m.keys.ValuePrev):
-		return true, m, m.cycleSideValue(-1)
+	case key.Matches(msg, m.keys.Toggle), key.Matches(msg, m.keys.Details):
+		return true, m, nil
 	}
 	return false, m, nil
 }

@@ -44,9 +44,9 @@ func dockerfileModel(t *testing.T) Model {
 	)
 }
 
-// TestDockerfileRowSitsBesideItsComposeFile is what the tree does with a row
-// written to a file that is not a compose file: it becomes a leaf of its own,
-// under the directory header the stack already had.
+// TestDockerfileRowSitsBesideItsComposeFile is what the list does with a row
+// written to a file that is not a compose file: the Dockerfile is a group of
+// its own, next to the compose file that builds it.
 func TestDockerfileRowSitsBesideItsComposeFile(t *testing.T) {
 	t.Parallel()
 
@@ -58,12 +58,16 @@ func TestDockerfileRowSitsBesideItsComposeFile(t *testing.T) {
 			headers = append(headers, m.groupInfo(e.node, false).Label)
 		}
 	}
-	assert.Equal(t, []string{"tests/keycloak", "Dockerfile", "compose.yaml"}, headers)
+	assert.Equal(t, []string{"tests/keycloak/Dockerfile", "tests/keycloak/compose.yaml"}, headers)
 
-	view := m.View()
-	assert.Contains(t, view, "▾ Dockerfile  (1 update, 0 selected)")
-	assert.Contains(t, view, "quay.io/keycloak/keycloak")
-	assert.Contains(t, view, "26.0.7 → 26.7.2")
+	view := plainText(m.View())
+	assert.Contains(t, view, "▾ tests/keycloak/Dockerfile  1 update ─")
+	// The row names the service; the image column is budgeted narrower than the
+	// full registry reference, so only the service is guaranteed on the line.
+	assert.Contains(t, view, "keycloak")
+	// The list is narrowed by the sidebar at this width, so the delta falls back
+	// to the destination, which is where the row is going.
+	assert.Contains(t, view, "26.7.2")
 }
 
 // TestDockerfileSidebarNamesTheFile guards the one thing the row itself cannot
@@ -72,8 +76,7 @@ func TestDockerfileSidebarNamesTheFile(t *testing.T) {
 	t.Parallel()
 
 	m := dockerfileModel(t)
-	m = feed(t, m, keyMsg("k")) // onto the Dockerfile row
-
+	// The Dockerfile sorts first, so its row is where the cursor starts.
 	row := m.currentRow()
 	assert.NotNil(t, row)
 	assert.True(t, row.Update.IsDockerfile())

@@ -34,8 +34,7 @@ func (m Model) withVersioningWriter(writes *[]versioningWrite) Model {
 // with the given field under it.
 func onSidebar(t *testing.T, m Model, field sideField) Model {
 	t.Helper()
-	m = feed(t, m, keyMsg("j"))
-	require.NotNil(t, m.currentRow())
+	m = moveToRow(t, m)
 	m.focus = focusSide
 	m.sideField = field
 	return m
@@ -52,7 +51,7 @@ func TestVersioningFieldOnlyShowsOnUnreadableRows(t *testing.T) {
 		updateEvent("a/compose.yml", "traefik", "v2.9.3", "v2.9.4", "patch"),
 	)
 
-	m = feed(t, m, keyMsg("j"))
+	// The cursor starts on the first row.
 	require.Equal(t, "traefik", m.currentRow().Update.ImageName)
 	assert.False(t, m.fieldVisible(fieldVersioning))
 	assert.NotContains(t, sidebarText(m), "versioning")

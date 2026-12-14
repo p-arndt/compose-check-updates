@@ -70,39 +70,41 @@ func TestPinRowShowsTheDigestItWouldWrite(t *testing.T) {
 	r := *rowFor(t, m, "nginx")
 	require.Equal(t, policy.LevelPin, r.Level)
 
-	tail := rowTailPlain(r, r.otherTargets())
-	assert.Equal(t, "latest → @"+shortDigest(testDigest), tail)
-	assert.Contains(t, m.theme.rowTail(r, tail, r.otherTargets(), 80), shortDigest(testDigest))
+	// The row names the digest as its destination. The delta column is too narrow
+	// for "latest → @sha256:…", so it falls back to the destination alone.
+	out := plain(m.theme.RowLine(r, false, 120))
+	assert.Contains(t, out, "@sha256:")
 }
 
-// The badge and the colour are the level's own, so a pin cannot be mistaken for
-// a version bump at a glance.
+// The level is spelled as a word in the row's own colour, so a pin cannot be
+// mistaken for a version bump at a glance.
 func TestPinLevelHasItsOwnColour(t *testing.T) {
 	t.Parallel()
 
 	theme := DefaultTheme()
 	assert.Equal(t, theme.Pin, theme.LevelColor(policy.LevelPin))
 	assert.NotEqual(t, theme.Digest, theme.LevelColor(policy.LevelPin))
-	assert.Contains(t, theme.Badge(policy.LevelPin), "PIN")
+
+	row := sampleRow()
+	row.Level = policy.LevelPin
+	assert.Contains(t, plain(theme.RowLine(row, false, 100)), " PIN ")
 }
 
-// The bar's stop and the `p` key are the same setting, and the stop says which
-// of the two states it is in.
-func TestBarPinsStopTogglesTheSameSetting(t *testing.T) {
+// `p` is the one switch for floating tags: it lists or hides their rows, and the
+// status line says which state it left them in.
+func TestPinKeyTogglesFloatingRows(t *testing.T) {
 	t.Parallel()
 
 	m := newTestModel()
 	m = feed(t, m, pinEvent("a/compose.yml", "nginx", "latest", testDigest))
 	require.False(t, m.showFloating)
 
-	m = focusStop(t, m, "floating")
-	stop := m.barStops()[m.barStop]
-	assert.Equal(t, "hidden", stop.value)
-
-	m = feed(t, m, keyMsg(" "))
+	m = feed(t, m, keyMsg("p"))
 	assert.True(t, m.showFloating)
-	assert.Equal(t, "listed", m.barStops()[m.barStop].value)
 	assert.Contains(t, strings.ToLower(m.statusText), "floating tag")
+
+	m = feed(t, m, keyMsg("p"))
+	assert.False(t, m.showFloating)
 }
 
 // Pinning offers no choice of level, so the target keys have to leave the row
@@ -113,7 +115,7 @@ func TestTargetKeysLeaveAPinAlone(t *testing.T) {
 	m := newTestModel().withFloatingListed()
 	m = feed(t, m, pinEvent("a/compose.yml", "nginx", "latest", testDigest))
 
-	m = feed(t, m, keyMsg("t"), keyMsg("t"))
+	m = feed(t, m, keyMsg("s"), keyMsg("s"))
 
 	r := rowFor(t, m, "nginx")
 	assert.Equal(t, policy.LevelPin, r.Level)
@@ -122,7 +124,7 @@ func TestTargetKeysLeaveAPinAlone(t *testing.T) {
 	assert.False(t, r.NoTarget, "a pin is applicable, whatever the target says")
 }
 
-// Hiding the rows has to disarm them too: `A` would otherwise write a digest
+// Hiding the rows has to disarm them too: `a` would otherwise write a digest
 // into a line nobody can see, and the apply count would name rows no header
 // reports. A version row's selection is none of the switch's business.
 func TestHidingFloatingRowsClearsTheirSelection(t *testing.T) {
@@ -134,7 +136,7 @@ func TestHidingFloatingRowsClearsTheirSelection(t *testing.T) {
 		updateEvent("a/compose.yml", "traefik", "v2.9.3", "v2.9.4", "patch"),
 	)
 
-	m = feed(t, m, keyMsg("a")) // select everything
+	m = feed(t, m, keyMsg("k"), keyMsg(" ")) // onto the file header: tick everything in it
 	require.Equal(t, 2, m.selectedCount())
 
 	m = feed(t, m, keyMsg("p"))

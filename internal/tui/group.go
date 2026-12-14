@@ -8,23 +8,20 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-// GroupInfo is everything a collapsible header shows, at any depth of the tree.
-// Selected counts every row beneath the node, hidden ones included: collapsing
-// must never make a pending selection invisible.
+// GroupInfo is everything a file's header shows. Selected counts every row of
+// the file, hidden ones included: collapsing or filtering must never make a
+// pending selection invisible.
 type GroupInfo struct {
-	Path      string // the node key — full path prefix, used for identity only
-	Label     string // what the header prints: the node's compressed segment(s)
-	Depth     int    // 0 for a root; each level indents by two spaces
-	IsDir     bool   // false when the node is a compose file owning rows directly
+	Path      string // the node key — the normalised file path, used for identity only
+	Label     string // what the header prints: the path below the scan root
 	Shown     int    // rows passing the current filter — what the group holds
-	Total     int    // rows beneath the node regardless of the filter
+	Total     int    // rows of the file regardless of the filter
 	Selected  int
 	Collapsed bool
 	Cursor    bool
 }
 
-// groupInfo gathers the counts for one tree node's header. Directories aggregate
-// over their subtree and files over their own rows — the same walk either way.
+// groupInfo gathers the counts for one file's header.
 func (m Model) groupInfo(nodeIdx int, cursor bool) GroupInfo {
 	if nodeIdx < 0 || nodeIdx >= len(m.nodes) {
 		return GroupInfo{Cursor: cursor}
@@ -32,20 +29,15 @@ func (m Model) groupInfo(nodeIdx int, cursor bool) GroupInfo {
 	n := m.nodes[nodeIdx]
 	g := GroupInfo{
 		Path:      n.key,
-		Label:     n.label,
-		Depth:     n.depth,
-		IsDir:     !n.isFile,
+		Label:     m.relLabel(n.label),
 		Collapsed: m.collapsed[n.key],
 		Cursor:    cursor,
 	}
 
-	// From m.rows rather than subtreeRows, which already honours the filter: Total
-	// has to see the hidden rows so the header can say "2 of 7 updates". A file
-	// only has a node when it has a visible row, so the mask is the same set
-	// subtreeFiles would name, without building it for every header on screen.
-	in := m.subtreeMask(nodeIdx)
+	// From m.rows rather than nodeRows, which already honours the filter: Total
+	// has to see the hidden rows so the header can say "2 of 7 updates".
 	for _, r := range m.rows {
-		if n := m.fileNode(r.FilePath()); n < 0 || !in[n] {
+		if m.fileNode(r.FilePath()) != nodeIdx {
 			continue
 		}
 		// Both counts go through the same predicates the list itself uses, so the
@@ -64,14 +56,23 @@ func (m Model) groupInfo(nodeIdx int, cursor bool) GroupInfo {
 	return g
 }
 
-// GroupHeader renders one tree node as a single line, indented two spaces per
-// level so the nesting is readable without box drawing, e.g.
+// groupRowIndent is how far a row sits in from its file header. Four columns,
+// not two: the header has to read as the start of a block at a glance, and a
+// row mark one step in from the fold arrow does not do that.
+const groupRowIndent = 4
+
+// groupRuleMin is the shortest rule worth drawing after a header's counts;
+// with less room than that the header simply ends.
+const groupRuleMin = 3
+
+// GroupHeader renders one file as a section heading across the whole width:
 //
-//	▾ tests/                        (7 updates, 1 selected)
-//	  ▸ folder1/compose.yaml        (2 updates, 1 selected)
+//	▾ proxy/compose.yaml  2 updates · 1 ticked ─────────────────────────
 //
-// with ▾ when the group is expanded. Truncated from the left, because the tail
-// identifies the node.
+// with ▸ when the group is folded. The rule is what sets a header apart from
+// the rows under it even without colour; with colour the directory — the part
+// that tells two compose.yaml files apart — carries the accent. The path is
+// truncated from the left, because its tail identifies the file.
 func (t Theme) GroupHeader(g GroupInfo, width int) string {
 	w := clampWidth(width)
 
@@ -80,37 +81,35 @@ func (t Theme) GroupHeader(g GroupInfo, width int) string {
 		arrow = "▸"
 	}
 
-	indent := strings.Repeat("  ", max(g.Depth, 0))
-	count := fmt.Sprintf("  (%s, %d selected)", groupCountText(g.Shown, g.Total), g.Selected)
+	count := groupCountText(g.Shown, g.Total)
+	ticked := ""
+	if g.Selected > 0 {
+		ticked = fmt.Sprintf(" · %d ticked", g.Selected)
+	}
+	countW := utf8.RuneCountInString(count) + utf8.RuneCountInString(ticked)
 
-	// A trailing slash marks a directory. The colour below says the same, but this
-	// is the cue that survives a monochrome terminal or a copied-out screenshot.
-	label := g.Label
-	if g.IsDir {
-		label += "/"
+	// Arrow and its gap, the label, two spaces, the counts. The label is what
+	// gives way; the rule only takes what is left over.
+	budget := max(w-2-2-countW, 4)
+	label := truncateLeft(g.Label, budget)
+
+	dir, base := "", label
+	if i := strings.LastIndex(label, "/"); i >= 0 {
+		dir, base = label[:i+1], label[i+1:]
+	}
+	name := t.accent().Render(base)
+	if dir != "" {
+		name = t.accent().Render(dir) + lipgloss.NewStyle().Foreground(t.Text).Bold(true).Render(base)
 	}
 
-	// Directories carry the plain text colour and files the accent, so the two are
-	// distinguishable without relying on the indent. Both stay bold: they are headers.
-	labelStyle := t.accent()
-	if g.IsDir {
-		labelStyle = lipgloss.NewStyle().Foreground(t.Text).Bold(true)
+	line := t.dim().Render(arrow) + " " + name + "  " + t.dim().Render(count)
+	if ticked != "" {
+		line += lipgloss.NewStyle().Foreground(t.Accent).Render(ticked)
 	}
-	// The arrow occupies the slot a row uses for its cursor marker, so the cursor
-	// is carried by the underline and the highlight background instead.
-	if g.Cursor {
-		labelStyle = labelStyle.Underline(true)
+	if n := w - lipgloss.Width(line) - 1; n >= groupRuleMin {
+		line += " " + t.rule().Render(strings.Repeat("─", n))
 	}
-
-	// The indent eats into the label's budget rather than the count's, so a deep
-	// node loses characters off its front instead of pushing the line past width.
-	budget := max(w-len(indent)-2-utf8.RuneCountInString(count), 4)
-
-	line := fit(indent+labelStyle.Render(arrow+" "+truncateLeft(label, budget))+t.dim().Render(count), w)
-	if g.Cursor {
-		line = t.highlight().Render(line)
-	}
-	return line
+	return t.bar(fit(line, w), w, g.Cursor)
 }
 
 // groupCountText spells out the update count, mentioning the filtered-away rows
@@ -123,4 +122,17 @@ func groupCountText(shown, total int) string {
 		return "1 update"
 	}
 	return fmt.Sprintf("%d updates", total)
+}
+
+// relLabel drops the scan root from a header path: the header line above the
+// list already names it, and repeating it on every file is noise.
+func (m Model) relLabel(label string) string {
+	root := strings.Trim(strings.ReplaceAll(m.opts.Root, "\\", "/"), "/")
+	if root == "" || root == "." {
+		return label
+	}
+	if rest, ok := strings.CutPrefix(label, root+"/"); ok {
+		return rest
+	}
+	return label
 }

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -87,6 +88,47 @@ func keyMsg(s string) tea.KeyMsg {
 	return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(s)}
 }
 
+// tickAll ticks every row the list shows that can be ticked. It is setup for
+// the tests about what follows a selection; the keys that build one are space
+// on a row and space on a file header, and have tests of their own.
+func tickAll(m Model) Model {
+	for _, ri := range m.visible {
+		if m.rows[ri].Actionable() {
+			m.rows[ri].Selected = true
+		}
+	}
+	return m
+}
+
+// foldAll folds or unfolds every file, as pressing enter on each header would.
+func foldAll(m Model, folded bool) Model {
+	for _, n := range m.nodes {
+		m.collapsed[n.key] = folded
+	}
+	m.rebuild(m.cursorKey())
+	m.syncScroll()
+	return m
+}
+
+// onHeader puts the cursor on the header of the file it is in.
+func onHeader(t *testing.T, m Model) Model {
+	t.Helper()
+	i := m.headerIndex(m.cursorNode())
+	require.GreaterOrEqual(t, i, 0, "no header to put the cursor on")
+	m.cursor = i
+	m.syncScroll()
+	return m
+}
+
+// hintText is a hint set as the footer words it: "space tick", "←→ version".
+func hintText(bs []key.Binding) []string {
+	out := make([]string, 0, len(bs))
+	for _, b := range bs {
+		out = append(out, b.Help().Key+" "+b.Help().Desc)
+	}
+	return out
+}
+
 func rowNames(m Model) []string {
 	var out []string
 	for _, r := range m.rows {
@@ -131,7 +173,8 @@ func TestCursorStaysOnSameRowWhenRowInsertedAbove(t *testing.T) {
 	)
 
 	// Entries are [hdr b, redis, hdr c, nginx] — headers are navigable lines too.
-	m = feed(t, m, keyMsg("j"), keyMsg("j"), keyMsg("j")) // cursor on nginx
+	// The cursor starts on redis, the first row; two steps reach nginx.
+	m = feed(t, m, keyMsg("j"), keyMsg("j"))
 	require.Equal(t, "nginx", m.currentRow().Update.ImageName)
 
 	// A row sorting above the cursor arrives mid-scan.
@@ -141,7 +184,7 @@ func TestCursorStaysOnSameRowWhenRowInsertedAbove(t *testing.T) {
 	assert.Equal(t, 5, m.cursor)
 }
 
-func TestFilterCyclingChangesVisibleRows(t *testing.T) {
+func TestFilterTabsChangeVisibleRows(t *testing.T) {
 	t.Parallel()
 
 	m := newTestModel()
@@ -153,26 +196,26 @@ func TestFilterCyclingChangesVisibleRows(t *testing.T) {
 	require.Equal(t, FilterAll, m.filter)
 	require.Len(t, m.visible, 3)
 
-	m = feed(t, m, keyMsg("f")) // major
+	m = feed(t, m, keyMsg("2"))
 	assert.Equal(t, FilterMajor, m.filter)
 	assert.Equal(t, []string{"postgres"}, visibleNames(m))
 
-	m = feed(t, m, keyMsg("f")) // minor
+	m = feed(t, m, keyMsg("3"))
 	assert.Equal(t, []string{"caddy"}, visibleNames(m))
 
-	m = feed(t, m, keyMsg("f")) // patch
+	m = feed(t, m, keyMsg("4"))
 	assert.Equal(t, []string{"redis"}, visibleNames(m))
 
-	m = feed(t, m, keyMsg("f")) // digest — matches nothing here
+	m = feed(t, m, keyMsg("5")) // digest — matches nothing here
 	assert.Empty(t, m.visible)
 	assert.Equal(t, 0, m.cursor)
 
-	m = feed(t, m, keyMsg("f")) // back to all
+	m = feed(t, m, keyMsg("1"))
 	assert.Equal(t, FilterAll, m.filter)
 	assert.Len(t, m.visible, 3)
 }
 
-func TestSelectAllOnlySelectsVisibleRows(t *testing.T) {
+func TestSpaceOnAHeaderOnlyTicksVisibleRows(t *testing.T) {
 	t.Parallel()
 
 	m := newTestModel()
@@ -181,15 +224,16 @@ func TestSelectAllOnlySelectsVisibleRows(t *testing.T) {
 		updateEvent("a/compose.yml", "postgres", "15", "16", "major"),
 	)
 
-	m = feed(t, m, keyMsg("f"), keyMsg("a")) // filter=major, select all visible
+	m = feed(t, m, keyMsg("2"), keyMsg("k"), keyMsg(" ")) // major tab, onto the header, tick the file
 	require.Equal(t, FilterMajor, m.filter)
+	require.Nil(t, m.currentRow())
 
 	assert.Equal(t, 1, m.selectedCount())
 	assert.Len(t, m.selectedRows(), 1)
 	assert.Equal(t, "postgres", m.selectedRows()[0].Update.ImageName)
 }
 
-func TestToggleAndSelectNone(t *testing.T) {
+func TestSpaceTicksARowAndAWholeFile(t *testing.T) {
 	t.Parallel()
 
 	m := newTestModel()
@@ -198,15 +242,17 @@ func TestToggleAndSelectNone(t *testing.T) {
 		updateEvent("a/compose.yml", "postgres", "15", "16", "major"),
 	)
 
-	m = feed(t, m, keyMsg("j")) // off the file header, onto the first row
+	// The cursor starts on the first row.
+	require.Equal(t, "caddy", m.currentRow().Update.ImageName)
 	m = feed(t, m, keyMsg(" "))
 	assert.Equal(t, 1, m.selectedCount())
 	m = feed(t, m, keyMsg(" "))
 	assert.Equal(t, 0, m.selectedCount())
 
-	m = feed(t, m, keyMsg("a"))
+	// On the file header space ticks everything in it, and clears it again.
+	m = feed(t, m, keyMsg("k"), keyMsg(" "))
 	assert.Equal(t, 2, m.selectedCount())
-	m = feed(t, m, keyMsg("n"))
+	m = feed(t, m, keyMsg(" "))
 	assert.Equal(t, 0, m.selectedCount())
 }
 
@@ -218,7 +264,7 @@ func TestApplyResultsSetRowState(t *testing.T) {
 		updateEvent("a/compose.yml", "caddy", "2.7", "2.8", "minor"),
 		updateEvent("a/compose.yml", "postgres", "15", "16", "major"),
 	)
-	m = feed(t, m, keyMsg("a"))
+	m = tickAll(m)
 
 	m.phase = phaseApplying
 	m.applyActive = 2
@@ -245,7 +291,7 @@ func TestApplyAllFailedSkipsRestartPrompt(t *testing.T) {
 
 	m := newTestModel()
 	m = feed(t, m, updateEvent("a/compose.yml", "caddy", "2.7", "2.8", "minor"))
-	m = feed(t, m, keyMsg("a"))
+	m = tickAll(m)
 
 	m.phase = phaseApplying
 	m.applyActive = 1
@@ -280,58 +326,69 @@ func TestApplyWithNothingSelectedStaysBrowsing(t *testing.T) {
 	m := newTestModel()
 	m = feed(t, m, updateEvent("a/compose.yml", "caddy", "2.7", "2.8", "minor"))
 
-	m = feed(t, m, keyMsg("A"))
+	m = feed(t, m, keyMsg("a"))
 
 	assert.Equal(t, phaseBrowsing, m.phase)
 	assert.Equal(t, StatusWarn, m.statusKind)
 	assert.NotEmpty(t, m.statusText)
 }
 
-func TestApplyWithSelectionEntersApplying(t *testing.T) {
+func TestApplyWithSelectionOpensReviewThenWrites(t *testing.T) {
 	t.Parallel()
 
 	m := newTestModel()
 	m = feed(t, m, updateEvent("a/compose.yml", "caddy", "2.7", "2.8", "minor"))
-	m = feed(t, m, keyMsg("j"), keyMsg(" "))
+	m = feed(t, m, keyMsg(" "))
 
-	next, cmd := m.Update(keyMsg("A"))
+	// a opens the review sheet; nothing is written yet.
+	next, cmd := m.Update(keyMsg("a"))
 	m = next.(Model)
+	assert.Equal(t, phaseReview, m.phase)
+	assert.Nil(t, cmd)
+	assert.Equal(t, 0, m.applyActive)
 
+	// enter on the sheet is what writes.
+	next, cmd = m.Update(keyMsg("enter"))
+	m = next.(Model)
 	assert.Equal(t, phaseApplying, m.phase)
 	assert.NotNil(t, cmd)
 	assert.Equal(t, 1, m.applyActive)
 }
 
 // The safety property the whole rebinding exists for: enter is the key a user
-// hits by reflex, so it must never reach the disk.
-func TestEnterOnlyTogglesAndNeverApplies(t *testing.T) {
+// hits by reflex, so it must never reach the disk. On a row it opens the detail
+// column rather than ticking, and space is what ticks.
+func TestEnterNeitherTicksNorApplies(t *testing.T) {
 	t.Parallel()
 
 	m := newTestModel()
 	m = feed(t, m, updateEvent("a/compose.yml", "caddy", "2.7", "2.8", "minor"))
+	m.width = 200 // a sidebar to open, so enter has somewhere to go
+	m = moveToRow(t, m)
 
-	next, _ := m.Update(keyMsg("j"))
-	m = next.(Model)
 	next, cmd := m.Update(keyMsg("enter"))
 	m = next.(Model)
-
-	assert.Equal(t, 1, m.selectedCount(), "enter still toggles")
+	assert.Equal(t, focusSide, m.focus, "enter opens the detail column on a row")
+	assert.Equal(t, 0, m.selectedCount(), "enter no longer ticks")
 	assert.Equal(t, phaseBrowsing, m.phase, "enter must not start an apply")
 	assert.Nil(t, cmd)
 	assert.Equal(t, 0, m.applyActive)
 	assert.Empty(t, m.applyQueue)
 
-	// Even with a selection already staged, enter only un-toggles it.
+	// Back on the list, space ticks and enter still leaves the selection alone.
+	m = feed(t, m, tea.KeyMsg{Type: tea.KeyEsc}, keyMsg(" "))
+	require.Equal(t, focusList, m.focus)
+	require.Equal(t, 1, m.selectedCount())
 	next, cmd = m.Update(keyMsg("enter"))
 	m = next.(Model)
-	assert.Equal(t, 0, m.selectedCount())
+	assert.Equal(t, 1, m.selectedCount())
 	assert.Equal(t, phaseBrowsing, m.phase)
 	assert.Nil(t, cmd)
 }
 
-// `a` and `A` are distinct keys; a select-all that also wrote files would be the
-// worst possible confusion of the two.
-func TestLowercaseAOnlySelectsAndNeverApplies(t *testing.T) {
+// space ticks and `a` reviews: neither may write, and the review sheet must
+// leave the selection exactly as it was.
+func TestTickAndReviewNeverWrite(t *testing.T) {
 	t.Parallel()
 
 	m := newTestModel()
@@ -339,138 +396,64 @@ func TestLowercaseAOnlySelectsAndNeverApplies(t *testing.T) {
 		updateEvent("a/compose.yml", "caddy", "2.7", "2.8", "minor"),
 		updateEvent("a/compose.yml", "postgres", "15", "16", "major"),
 	)
+	m = feed(t, m, keyMsg("k")) // onto the file header
 
-	next, cmd := m.Update(keyMsg("a"))
+	next, cmd := m.Update(keyMsg(" "))
 	m = next.(Model)
-
 	assert.Equal(t, 2, m.selectedCount())
 	assert.Equal(t, phaseBrowsing, m.phase)
 	assert.Nil(t, cmd)
 	assert.Equal(t, 0, m.applyActive)
 
-	// And `A` in turn selects nothing new — it only commits what `a` staged.
-	next, cmd = m.Update(keyMsg("A"))
+	// a opens the sheet, esc backs out of it, and the selection survives.
+	next, cmd = m.Update(keyMsg("a"))
 	m = next.(Model)
-	assert.Equal(t, phaseApplying, m.phase)
-	assert.NotNil(t, cmd)
-	assert.Equal(t, 2, m.selectedCount(), "A must not touch the selection")
-}
-
-func TestApplyRowAppliesOnlyTheCursorRowAndLeavesTheSelection(t *testing.T) {
-	t.Parallel()
-
-	m := newTestModel()
-	m = feed(t, m,
-		updateEvent("a/compose.yml", "caddy", "2.7", "2.8", "minor"),
-		updateEvent("a/compose.yml", "postgres", "15", "16", "major"),
-	)
-
-	// Stage a selection on caddy, then apply postgres with the cursor on it.
-	m = feed(t, m, keyMsg("j"), keyMsg(" "))
-	require.Equal(t, 1, m.selectedCount())
-
-	m = feed(t, m, keyMsg("j"))
-	require.Equal(t, "postgres", m.currentRow().Update.ImageName)
-
-	next, cmd := m.Update(keyMsg("u"))
-	m = next.(Model)
-	require.NotNil(t, cmd)
-	assert.Equal(t, phaseApplying, m.phase)
-	assert.Equal(t, 1, m.applyActive, "exactly one row is queued")
-
-	// The staged selection is untouched: u reads the cursor, not the selection.
-	assert.True(t, rowFor(t, m, "caddy").Selected)
-	assert.False(t, rowFor(t, m, "postgres").Selected)
-
-	m = feed(t, m, applyResultMsg{key: rowKey(*rowFor(t, m, "postgres"))})
-	assert.Equal(t, RowApplied, rowFor(t, m, "postgres").State)
-	assert.Equal(t, RowPending, rowFor(t, m, "caddy").State, "the selected row was not written")
-}
-
-func TestApplyRowIsANoopOnHeaderNoTargetAndAppliedRows(t *testing.T) {
-	t.Parallel()
-
-	// On a header: the cursor starts there.
-	m := newTestModel()
-	m = feed(t, m, updateEvent("a/compose.yml", "caddy", "2.7", "2.8", "minor"))
-	require.Nil(t, m.currentRow())
-
-	next, cmd := m.Update(keyMsg("u"))
-	m = next.(Model)
+	assert.Equal(t, phaseReview, m.phase)
 	assert.Nil(t, cmd)
+	assert.Equal(t, 0, m.applyActive)
+
+	m = feed(t, m, tea.KeyMsg{Type: tea.KeyEsc})
 	assert.Equal(t, phaseBrowsing, m.phase)
-	assert.NotEmpty(t, m.statusText)
-
-	// On a NoTarget row: nothing to write at the current target.
-	nt := newTestModel()
-	nt = feed(t, nt, levelEvent("postgres", "15", "", "", "16"))
-	nt = feed(t, nt, keyMsg("t"), keyMsg("j")) // → patch, onto the row
-	require.True(t, nt.currentRow().NoTarget)
-
-	next, cmd = nt.Update(keyMsg("u"))
-	nt = next.(Model)
-	assert.Nil(t, cmd)
-	assert.Equal(t, phaseBrowsing, nt.phase)
-	assert.Equal(t, StatusWarn, nt.statusKind)
-
-	// On an already-applied row: re-writing it is a no-op, not a second write.
-	ap := newTestModel()
-	ap = feed(t, ap, updateEvent("a/compose.yml", "caddy", "2.7", "2.8", "minor"))
-	ap = feed(t, ap, keyMsg("j"))
-	ap.rows[0].State = RowApplied
-
-	next, cmd = ap.Update(keyMsg("u"))
-	ap = next.(Model)
-	assert.Nil(t, cmd)
-	assert.Equal(t, phaseBrowsing, ap.phase)
-	assert.Contains(t, ap.statusText, "already")
+	assert.Equal(t, 2, m.selectedCount(), "backing out of the sheet must not untick")
 }
 
 // Re-pointing a row clears its resolved digest, and Update() then refuses the
-// stale tag/digest pair outright. Both apply keys must therefore resolve first,
-// or digest-pinned rows fail visibly on either path.
+// stale tag/digest pair outright. Applying must therefore resolve first, or
+// digest-pinned rows fail visibly.
 //
 // The image points at a dead local port so the resolve fails offline and fast:
 // what matters is that the row reports a *fetch* failure, which only happens if
 // ResolveDigest ran, and never Update()'s "refusing to update" refusal.
-func TestBothApplyPathsResolveDigestsBeforeWriting(t *testing.T) {
+func TestApplyResolvesDigestsBeforeWriting(t *testing.T) {
 	t.Parallel()
 
-	for _, k := range []string{"A", "u"} {
-		t.Run(k, func(t *testing.T) {
-			t.Parallel()
+	m := newTestModel()
+	ev := updateEvent("a/compose.yml", "127.0.0.1:1/myrepo/myapp", "1.0", "2.0", "major")
+	// A digest resolved for the OLD tag: exactly the state re-pointing leaves.
+	ev.ev.Update.CurrentDigest = "sha256:aaaa"
+	ev.ev.Update.LatestDigest = "sha256:bbbb"
+	m = feed(t, m, ev)
 
-			m := newTestModel()
-			ev := updateEvent("a/compose.yml", "127.0.0.1:1/myrepo/myapp", "1.0", "2.0", "major")
-			// A digest resolved for the OLD tag: exactly the state re-pointing leaves.
-			ev.ev.Update.CurrentDigest = "sha256:aaaa"
-			ev.ev.Update.LatestDigest = "sha256:bbbb"
-			m = feed(t, m, ev)
-			m = feed(t, m, keyMsg("j"))
-			if k == "A" {
-				m = feed(t, m, keyMsg(" "))
-			}
+	// The one path that writes: tick, a, then enter on the sheet.
+	m = feed(t, m, keyMsg(" "), keyMsg("a"))
+	next, cmd := m.Update(keyMsg("enter"))
+	m = next.(Model)
+	require.NotNil(t, cmd, "the row must actually be queued")
+	assert.Equal(t, phaseApplying, m.phase, "the write runs off the UI thread")
 
-			next, cmd := m.Update(keyMsg(k))
-			m = next.(Model)
-			require.NotNil(t, cmd, "the row must actually be queued")
-			assert.Equal(t, phaseApplying, m.phase, "the write runs off the UI thread")
-
-			// The work is deferred into the command rather than done inside Update.
-			// tea.Batch collapses a single command, so unwrap only if it batched.
-			msg := cmd()
-			if batch, ok := msg.(tea.BatchMsg); ok {
-				require.Len(t, batch, 1)
-				msg = batch[0]()
-			}
-
-			res, ok := msg.(applyResultMsg)
-			require.True(t, ok)
-			require.Error(t, res.err)
-			assert.NotContains(t, res.err.Error(), "refusing to update",
-				"a skipped ResolveDigest is what produces this refusal")
-		})
+	// The work is deferred into the command rather than done inside Update.
+	// tea.Batch collapses a single command, so unwrap only if it batched.
+	msg := cmd()
+	if batch, ok := msg.(tea.BatchMsg); ok {
+		require.Len(t, batch, 1)
+		msg = batch[0]()
 	}
+
+	res, ok := msg.(applyResultMsg)
+	require.True(t, ok)
+	require.Error(t, res.err)
+	assert.NotContains(t, res.err.Error(), "refusing to update",
+		"a skipped ResolveDigest is what produces this refusal")
 }
 
 func TestCursorClampsAndEmptyListIsSafe(t *testing.T) {
@@ -598,8 +581,7 @@ func TestCapturedLogsSurfaceInTheStatusLine(t *testing.T) {
 	require.Len(t, m.scanErrs, 1)
 	// The scanning line has no room for the message itself, so it points at the
 	// key that shows every one of them instead.
-	assert.Contains(t, m.statusLine(), "1 issue(s)")
-	assert.Contains(t, m.statusLine(), "press i")
+	assert.Contains(t, footerText(m), "1 issue (i)")
 	assert.Contains(t, plainText(m.issuesView()), "Skipping (failed fetching tags)")
 
 	// Draining twice must not duplicate it.
@@ -647,17 +629,17 @@ func TestGlobalTargetCyclingRepointsRows(t *testing.T) {
 	m = feed(t, m, levelEvent("traefik", "v2.9.3", "2.9.4", "2.11.0", "3.7.8"))
 	require.Equal(t, "3.7.8", rowFor(t, m, "traefik").Update.LatestTag)
 
-	m = feed(t, m, keyMsg("t")) // major → patch
+	m = feed(t, m, keyMsg("s")) // major → patch
 	assert.Equal(t, TargetPatch, m.target)
 	row := rowFor(t, m, "traefik")
 	assert.Equal(t, "2.9.4", row.Update.LatestTag)
 	assert.Equal(t, policy.Level("patch"), row.Level, "the badge must follow the selected tag")
 
-	m = feed(t, m, keyMsg("t")) // patch → minor
+	m = feed(t, m, keyMsg("s")) // patch → minor
 	assert.Equal(t, "2.11.0", rowFor(t, m, "traefik").Update.LatestTag)
 	assert.Equal(t, policy.Level("minor"), rowFor(t, m, "traefik").Level)
 
-	m = feed(t, m, keyMsg("t")) // minor → major, back where we started
+	m = feed(t, m, keyMsg("s")) // minor → major, back where we started
 	assert.Equal(t, TargetMajor, m.target)
 	assert.Equal(t, "3.7.8", rowFor(t, m, "traefik").Update.LatestTag)
 }
@@ -670,10 +652,10 @@ func TestGlobalTargetDeselectsRowsWithNothingAtThatLevel(t *testing.T) {
 		levelEvent("traefik", "v2.9.3", "2.9.4", "2.11.0", "3.7.8"),
 		levelEvent("postgres", "15", "", "", "16"), // major only
 	)
-	m = feed(t, m, keyMsg("a"))
+	m = feed(t, m, keyMsg("k"), keyMsg(" ")) // onto the file header, tick the file
 	require.Equal(t, 2, m.selectedCount())
 
-	m = feed(t, m, keyMsg("t")) // → patch
+	m = feed(t, m, keyMsg("s")) // → patch
 
 	pg := rowFor(t, m, "postgres")
 	assert.True(t, pg.NoTarget)
@@ -687,12 +669,13 @@ func TestGlobalTargetDeselectsRowsWithNothingAtThatLevel(t *testing.T) {
 	require.Len(t, m.selectedRows(), 1)
 	assert.Equal(t, "2.9.4", m.selectedRows()[0].Update.LatestTag)
 
-	// Selecting everything again must still skip it.
-	m = feed(t, m, keyMsg("a"))
+	// Ticking the whole file again must still skip it.
+	m = feed(t, m, keyMsg(" "), keyMsg(" "))
+	require.True(t, rowFor(t, m, "traefik").Selected)
 	assert.False(t, rowFor(t, m, "postgres").Selected)
 
 	// Widening the target brings it back.
-	m = feed(t, m, keyMsg("t"), keyMsg("t")) // → major
+	m = feed(t, m, keyMsg("s"), keyMsg("s")) // → major
 	assert.False(t, rowFor(t, m, "postgres").NoTarget)
 	assert.Equal(t, "16", rowFor(t, m, "postgres").Update.LatestTag)
 }
@@ -702,9 +685,9 @@ func TestToggleCannotSelectARowWithNoTarget(t *testing.T) {
 
 	m := newTestModel()
 	m = feed(t, m, levelEvent("postgres", "15", "", "", "16"))
-	m = feed(t, m, keyMsg("t")) // → patch, nothing available
+	m = feed(t, m, keyMsg("s")) // → patch, nothing available
 
-	m = feed(t, m, keyMsg("j"), keyMsg(" "))
+	m = feed(t, m, keyMsg(" "))
 	require.NotNil(t, m.currentRow())
 	assert.Equal(t, 0, m.selectedCount())
 }
@@ -721,7 +704,7 @@ func TestRowTargetCyclingStaysWithinAvailableTargets(t *testing.T) {
 	// Cursor is on redis? Rows sort by image name: redis after traefik.
 	require.Equal(t, "redis", m.rows[0].Update.ImageName)
 
-	m = feed(t, m, keyMsg("j"), keyMsg("j")) // past the file header, onto traefik
+	m = feed(t, m, keyMsg("j")) // off redis, the first row, onto traefik
 	require.Equal(t, "traefik", m.currentRow().Update.ImageName)
 	avail := m.currentRow().Update.AvailableTargets()
 	require.Equal(t, []policy.Level{"patch", "major"}, avail)
@@ -730,17 +713,17 @@ func TestRowTargetCyclingStaysWithinAvailableTargets(t *testing.T) {
 	// Forward from major wraps to patch, skipping the minor level it has no
 	// release for.
 	m.width = 200
-	m = feed(t, m, keyMsg("tab"), keyMsg("+"))
+	m = feed(t, m, keyMsg("enter"), keyMsg("l"))
 	assert.Equal(t, "2.9.4", m.currentRow().Update.LatestTag)
 	assert.Equal(t, policy.Level("patch"), m.currentRow().Level)
 
-	m = feed(t, m, keyMsg("+"))
+	m = feed(t, m, keyMsg("l"))
 	assert.Equal(t, "3.7.8", m.currentRow().Update.LatestTag)
 	assert.Equal(t, policy.Level("major"), m.currentRow().Level)
 
 	// Backwards, too — and never onto a level the image does not have.
 	for i := 0; i < 5; i++ {
-		m = feed(t, m, keyMsg("-"))
+		m = feed(t, m, keyMsg("h"))
 		require.Contains(t, avail, m.currentRow().Target)
 		require.False(t, m.currentRow().NoTarget)
 	}
@@ -754,13 +737,13 @@ func TestRowTargetCyclingRecoversARowWithNoGlobalTarget(t *testing.T) {
 
 	m := newTestModel()
 	m = feed(t, m, levelEvent("postgres", "15", "", "", "16"))
-	m = feed(t, m, keyMsg("t")) // → patch
+	m = feed(t, m, keyMsg("s")) // → patch
 	require.True(t, m.rows[0].NoTarget)
 
 	// Per-image control is the point of the feature: the row can be pointed back
 	// at the only level it actually has.
 	m.width = 200
-	m = feed(t, m, keyMsg("j"), keyMsg("tab"), keyMsg("+"))
+	m = feed(t, m, keyMsg("enter"), keyMsg("l"))
 	assert.False(t, m.rows[0].NoTarget)
 	assert.Equal(t, TargetMajor, m.rows[0].Target)
 	assert.Equal(t, "16", m.rows[0].Update.LatestTag)
@@ -778,7 +761,7 @@ func TestRowTargetIsANoopForDigestOnlyRows(t *testing.T) {
 
 	// No levels to choose between: the row must survive both keys unchanged.
 	m.width = 200
-	m = feed(t, m, keyMsg("j"), keyMsg("t"), keyMsg("tab"), keyMsg("+"))
+	m = feed(t, m, keyMsg("s"), keyMsg("enter"), keyMsg("l"))
 	assert.False(t, m.rows[0].NoTarget)
 	assert.Equal(t, policy.Level("digest"), m.rows[0].Level)
 	assert.Equal(t, "latest", m.rows[0].Update.LatestTag)
@@ -845,82 +828,160 @@ func TestFooterIsPinnedToTheLastRow(t *testing.T) {
 	// The hints are the final row however tall the terminal is: the frame pads
 	// between the boxes and the bottom chrome rather than letting the chrome
 	// float in the middle of the screen.
-	assert.Contains(t, plainText(lines[39]), "q quit")
+	assert.Contains(t, plainText(lines[39]), "? help")
 
-	// And the bar is the third row, pinned under the title and the status line.
-	// It is fixed chrome, not part of the pane: a bar that scrolled with the
-	// list would be a bar you could lose.
-	assert.Contains(t, plainText(lines[2]), "target")
-	assert.Contains(t, plainText(lines[2]), "show")
+	// The header is fixed chrome above the pane: the title with the strategy on
+	// the first line, the filter tabs on the second. It must not scroll with the
+	// list, or the strategy and the filters would be lost.
+	assert.Contains(t, plainText(lines[0]), "strategy:")
+	assert.Contains(t, plainText(lines[1]), "Major")
+}
+
+// browseKeys is the whole key set of the list, by what each key does. It is
+// written out here on purpose: the set was cut down to what can be used without
+// a help screen, and a key added to KeyMap has to be added here — and argued
+// for — before the tests pass again.
+var browseKeys = map[string][]string{
+	"up":         {"up", "k"},
+	"down":       {"down", "j"},
+	"pageUp":     {"pgup"},
+	"pageDown":   {"pgdown"},
+	"home":       {"home"},
+	"end":        {"end"},
+	"toggle":     {" "},
+	"details":    {"enter"},
+	"left":       {"left", "h"},
+	"right":      {"right", "l"},
+	"filterTab":  {"1", "2", "3", "4", "5"},
+	"filterNext": {"tab"},
+	"filterPrev": {"shift+tab"},
+	"target":     {"s"},
+	"floating":   {"p"},
+	"issues":     {"i"},
+	"notes":      {"r"},
+	"apply":      {"a"},
+	"back":       {"esc"},
+	"help":       {"?"},
+	"quit":       {"q", "ctrl+c"},
+}
+
+// The keys read outside the list: the release notes pager and the restart
+// question. They may reuse list keys, because the list is not listening then.
+var modalKeys = map[string][]string{
+	"notesClose":  {"esc", "q", "r"},
+	"notesTop":    {"g", "home"},
+	"notesBottom": {"G", "end"},
+	"yes":         {"y"},
+	"no":          {"n"},
+}
+
+// keyMapFields reads every binding off the KeyMap by reflection, so a field
+// added to the struct cannot be missed by the tests below.
+func keyMapFields(t *testing.T, k KeyMap) map[string][]string {
+	t.Helper()
+	out := map[string][]string{}
+	v := reflect.ValueOf(k)
+	for i := 0; i < v.NumField(); i++ {
+		b, ok := v.Field(i).Interface().(key.Binding)
+		require.True(t, ok, "KeyMap.%s is not a key.Binding", v.Type().Field(i).Name)
+		name := v.Type().Field(i).Name
+		out[strings.ToLower(name[:1])+name[1:]] = b.Keys()
+	}
+	return out
+}
+
+// The key set is the product: thirty bindings in six help sections is what this
+// test exists to prevent from growing back.
+func TestTheKeySetIsExactlyTheDocumentedOne(t *testing.T) {
+	t.Parallel()
+
+	want := map[string][]string{}
+	for name, keys := range browseKeys {
+		want[name] = keys
+	}
+	for name, keys := range modalKeys {
+		want[name] = keys
+	}
+	assert.Equal(t, want, keyMapFields(t, DefaultKeyMap()))
+
+	// The same thing said as a flat set, which is what a user has to learn.
+	var all []string
+	for _, keys := range browseKeys {
+		all = append(all, keys...)
+	}
+	assert.ElementsMatch(t, []string{
+		"up", "k", "down", "j", "pgup", "pgdown", "home", "end",
+		" ", "enter", "left", "h", "right", "l",
+		"1", "2", "3", "4", "5", "tab", "shift+tab",
+		"s", "a", "i", "r", "p",
+		"?", "q", "ctrl+c", "esc",
+	}, all)
 }
 
 // Two bindings answering the same key in the same phase means one of them
-// silently never fires, which is exactly the bug adding fold keys could cause.
+// silently never fires.
 func TestNoKeyIsBoundTwiceInTheBrowsingPhase(t *testing.T) {
 	t.Parallel()
 
-	k := DefaultKeyMap()
-	named := map[string][]key.Binding{
-		"up": {k.Up}, "down": {k.Down}, "pgup": {k.PageUp}, "pgdown": {k.PageDown},
-		"home": {k.Home}, "end": {k.End}, "toggle": {k.Toggle},
-		"selectAll": {k.SelectAll}, "selectNone": {k.SelectNone},
-		"toggleGroup": {k.ToggleGroup}, "collapseAll": {k.CollapseAll}, "expandAll": {k.ExpandAll},
-		"collapse": {k.Collapse}, "expand": {k.Expand},
-		"filter": {k.Filter}, "target": {k.Target}, "focus": {k.Focus}, "issues": {k.Issues},
-		"apply": {k.Apply}, "applyRow": {k.ApplyRow}, "help": {k.Help}, "quit": {k.Quit},
-		"bar": {k.Bar}, "focusPrev": {k.FocusPrev},
-	}
-
+	fields := keyMapFields(t, DefaultKeyMap())
 	owner := map[string]string{}
-	for name, bs := range named {
-		for _, b := range bs {
-			for _, s := range b.Keys() {
-				prev, taken := owner[s]
-				assert.False(t, taken, "key %q is bound to both %s and %s", s, prev, name)
-				owner[s] = name
-			}
+	for name := range browseKeys {
+		for _, s := range fields[name] {
+			prev, taken := owner[s]
+			assert.False(t, taken, "key %q is bound to both %s and %s", s, prev, name)
+			owner[s] = name
 		}
 	}
 
-	// The fold and issues keys in particular must have landed on free keys.
-	assert.Equal(t, []string{"z"}, k.ToggleGroup.Keys())
-	assert.Equal(t, []string{"C"}, k.CollapseAll.Keys())
-	assert.Equal(t, []string{"E"}, k.ExpandAll.Keys())
-	assert.Equal(t, []string{"i"}, k.Issues.Keys())
-
-	// `m` reaches the bar from anywhere, so it has to be free everywhere the
-	// browsing keys are read — the map above is what proves it still is.
-	assert.Equal(t, []string{"m"}, k.Bar.Keys())
-
-	// ←/h and →/l walk the tree while the list has the focus, which is the only
-	// place this test's uniqueness rule applies: ValueNext/ValuePrev share those
-	// keys deliberately, and are read only once the sidebar has taken over.
-	assert.Equal(t, []string{"left", "h"}, k.Collapse.Keys())
-	assert.Equal(t, []string{"right", "l"}, k.Expand.Keys())
-	assert.Contains(t, k.Focus.Keys(), "tab")
-
-	// The two write keys are the whole point of the rebinding: enter toggles and
-	// nothing else, and `a`/`A` are separate keys with separate meanings.
-	assert.Equal(t, []string{" ", "enter"}, k.Toggle.Keys())
-	assert.Equal(t, []string{"A"}, k.Apply.Keys())
-	assert.Equal(t, []string{"u"}, k.ApplyRow.Keys())
-	assert.Equal(t, []string{"a"}, k.SelectAll.Keys())
+	k := DefaultKeyMap()
 	assert.NotContains(t, k.Apply.Keys(), "enter", "enter must never write to disk")
-
 	// esc means "back" wherever it is read, and nothing else: it must never be
 	// one of the keys that ends the program.
-	assert.Equal(t, []string{"esc"}, k.IssuesClose.Keys())
 	assert.NotContains(t, k.Quit.Keys(), "esc", "esc goes back, it does not quit")
-	assert.Equal(t, []string{"q", "ctrl+c"}, k.Quit.Keys())
-
-	// Yes/No live in the restart phase only, where none of the above are read —
-	// which is the one reason `n` may also mean SelectNone while browsing.
-	assert.Equal(t, []string{"n"}, k.No.Keys())
-	assert.Equal(t, []string{"y"}, k.Yes.Keys())
 }
 
-// The hint footer is the only thing telling a first-time user the keys exist,
-// so it must be on screen without pressing anything.
+// The keys that were cut must be dead, not merely undocumented: none of them
+// may move the cursor, tick, fold, filter, retarget or start anything.
+func TestRemovedKeysDoNothing(t *testing.T) {
+	t.Parallel()
+
+	removed := []tea.KeyMsg{
+		keyMsg("f"), keyMsg("z"), keyMsg("C"), keyMsg("E"), keyMsg("+"), keyMsg("_"), keyMsg("-"),
+		keyMsg("u"), keyMsg("A"), keyMsg("t"), keyMsg("T"), keyMsg("n"),
+		{Type: tea.KeyCtrlA}, {Type: tea.KeyCtrlN},
+	}
+
+	snapshot := func(m Model) string {
+		var b strings.Builder
+		fmt.Fprintf(&b, "%d %d %v %d %d %d %v %v %v %v|", m.cursor, m.filter, m.target, m.focus, m.sideField,
+			m.phase, m.collapsed, m.showHelp, m.showIssues, m.showNotes)
+		for _, r := range m.rows {
+			fmt.Fprintf(&b, "%s %v %v %s %v|", r.Update.LatestTag, r.Selected, r.Target, r.Pin, r.State)
+		}
+		return b.String()
+	}
+
+	base, rec := sidebarModel(t)
+	onRow := feed(t, base, keyMsg(" "))
+	inDetails := feed(t, onRow, keyMsg("enter"))
+	require.Equal(t, focusSide, inDetails.focus)
+	header := feed(t, onRow, keyMsg("k"))
+	require.Nil(t, header.currentRow())
+
+	for name, m := range map[string]Model{"row": onRow, "header": header, "details": inDetails} {
+		for _, msg := range removed {
+			before := snapshot(m)
+			next, cmd := m.Update(msg)
+			assert.Equal(t, before, snapshot(next.(Model)), "%q changed the model on a %s", msg.String(), name)
+			assert.Nil(t, cmd, "%q started something on a %s", msg.String(), name)
+		}
+	}
+	assert.Empty(t, rec.writes, "and none of them wrote a cap")
+}
+
+// The hint footer is what makes the help dialog optional, so it must be on
+// screen without pressing anything, and it must be about the line the cursor
+// is on.
 func TestKeyHintFooterIsAlwaysVisible(t *testing.T) {
 	t.Parallel()
 
@@ -928,40 +989,107 @@ func TestKeyHintFooterIsAlwaysVisible(t *testing.T) {
 	m = feed(t, m, updateEvent("a/compose.yml", "caddy", "2.7", "2.8", "minor"))
 	m.width, m.height = 200, 24
 	require.False(t, m.showHelp, "the footer must not depend on ?")
+	require.NotNil(t, m.currentRow(), "the cursor starts on the first row")
 
-	v := plainText(m.View())
-	assert.Contains(t, v, "space/enter toggle")
-	// The tree is only usable if the keys that walk it are on screen; ←/h and →/l
-	// are what the footer leads with now that the list has depth. They say what
-	// they do on a row as well as on a header, since that is where they differ.
-	assert.Contains(t, v, "collapse / back")
-	assert.Contains(t, v, "expand / details")
-	assert.Contains(t, v, "A apply selected")
-	assert.Contains(t, v, "u apply row")
-	assert.Contains(t, v, "? help")
+	assert.Equal(t, []string{"space tick", "←→ version", "enter details", "a apply", "? help"},
+		hintText(m.hintBindings()))
+	assert.Contains(t, footerText(m), "space tick  ←→ version  enter details  a apply  ? help")
 
-	// ? opens the grouped listing as a dialog over the pane.
-	exp := feed(t, m, keyMsg("?"))
-	require.True(t, exp.showHelp)
-	// The dialog aligns its keys into a column, so the key and its description
-	// are separated by however much padding that alignment costs.
-	ev := plainText(exp.View())
-	assert.Regexp(t, `C\s+collapse all`, ev)
-	assert.Regexp(t, `E\s+expand all`, ev)
-	assert.Regexp(t, `z\s+fold node`, ev, "z still folds; only the footer dropped it")
-
-	// Grouped under headings rather than run together as one list.
-	for _, s := range exp.keys.HelpSections() {
-		assert.Contains(t, ev, s.Title, "every group is headed")
-	}
-	assert.Greater(t, exp.blockHeight(exp.helpDialog()), 1, "the help dialog is multi-line")
-	assert.Contains(t, ev, "closes this", "a dialog has to say how to leave it")
+	// On a file header the same keys mean something else, and the footer says so.
+	hdr := feed(t, m, keyMsg("k"))
+	require.Nil(t, hdr.currentRow())
+	assert.Contains(t, footerText(hdr), "space tick all  enter fold  a apply  ? help")
+	assert.Contains(t, footerText(feed(t, hdr, keyMsg("enter"))), "enter unfold")
 
 	// Both forms are budgeted for: the list never spills past its window.
-	for _, mm := range []Model{m, exp} {
+	for _, mm := range []Model{m, feed(t, m, keyMsg("?"))} {
 		assert.LessOrEqual(t, len(strings.Split(mm.listView(), "\n")), mm.listHeight())
 		assert.LessOrEqual(t, mm.blockHeight(mm.View()), mm.height)
 	}
+}
+
+// `i` is only worth a hint when there is something behind it.
+func TestIssuesHintOnlyShowsWhenThereAreIssues(t *testing.T) {
+	t.Parallel()
+
+	m := newTestModel()
+	m = feed(t, m, updateEvent("a/compose.yml", "caddy", "2.7", "2.8", "minor"))
+	m.width, m.height = 200, 24
+	assert.NotContains(t, footerText(m), "i issues")
+	assert.NotRegexp(t, `i\s+issues`, plainText(feed(t, m, keyMsg("?")).View()))
+
+	m = feed(t, m, issueEvent("a", "broken yaml"))
+	assert.Contains(t, footerText(m), "? help  i issues")
+	assert.Contains(t, footerText(m), "1 issue (i)", "the count on the left stays")
+	assert.Regexp(t, `i\s+issues`, plainText(feed(t, m, keyMsg("?")).View()))
+}
+
+// The help dialog is one small panel: every key the list reads, no headings, and
+// short enough to take in at a glance.
+func TestHelpDialogIsOneShortPanel(t *testing.T) {
+	t.Parallel()
+
+	m := newTestModel()
+	m = feed(t, m, updateEvent("a/compose.yml", "caddy", "2.7", "2.8", "minor"))
+
+	for _, size := range [][2]int{{120, 30}, {80, 24}, {200, 50}} {
+		m.width, m.height = size[0], size[1]
+		exp := feed(t, m, keyMsg("?"))
+		require.True(t, exp.showHelp)
+
+		dialog := plainText(exp.helpDialog())
+		for _, want := range []string{
+			`↑↓\s+move`, `space\s+tick \(on a file: all\)`,
+			`←→\s+version / fold`, `enter\s+details / fold`,
+			`tab / 1-5\s+show level`, `s\s+strategy`,
+			`a\s+review & apply`, `p\s+floating tags`,
+			`r\s+release notes`,
+			`esc\s+back`, `q\s+quit`,
+			`pgup pgdn home end\s+jump`,
+			`closes this`,
+		} {
+			assert.Regexp(t, want, dialog, "at %dx%d", size[0], size[1])
+		}
+		assert.LessOrEqual(t, exp.blockHeight(strings.Trim(exp.helpDialog(), "\n")), 14, "at %dx%d", size[0], size[1])
+		assert.Equal(t, m.height, frameHeight(exp.View()))
+		for _, line := range strings.Split(exp.View(), "\n") {
+			assert.LessOrEqual(t, lipgloss.Width(line), m.width)
+		}
+	}
+}
+
+// Too narrow for two columns, the dialog stacks them and loses nothing.
+func TestHelpPanelFallsBackToOneColumn(t *testing.T) {
+	t.Parallel()
+
+	k := DefaultKeyMap()
+	entries := k.HelpEntries(true)
+	theme := DefaultTheme()
+
+	wide := theme.HelpPanel(entries, k.HelpJump(), 76)
+	assert.Len(t, wide, len(entries)/2+1)
+
+	narrow := theme.HelpPanel(entries, k.HelpJump(), 34)
+	assert.Len(t, narrow, len(entries)+1)
+	for i, e := range entries {
+		assert.Contains(t, plainText(narrow[i]), e.Keys)
+		assert.Contains(t, plainText(narrow[i]), e.Desc)
+		assert.LessOrEqual(t, lipgloss.Width(narrow[i]), 34)
+	}
+}
+
+// A terminal too short for the whole dialog still has to say how to leave it.
+func TestHelpDialogOnAShortTerminalStillSaysHowToClose(t *testing.T) {
+	t.Parallel()
+
+	m := newTestModel()
+	m = feed(t, m, updateEvent("a/compose.yml", "caddy", "2.7", "2.8", "minor"))
+	m.width, m.height = 60, 12
+	m = feed(t, m, keyMsg("?"))
+
+	assert.Contains(t, plainText(m.helpDialog()), "closes this")
+	assert.Regexp(t, `↑↓\s+move`, plainText(m.helpDialog()))
+	assert.Equal(t, 12, frameHeight(m.View()))
 }
 
 // The dialog covers the pane, so a key that would act on a row it is hiding has
@@ -993,10 +1121,11 @@ func TestHintFooterIsContextualPerPhase(t *testing.T) {
 	m = feed(t, m, updateEvent("a/compose.yml", "caddy", "2.7", "2.8", "minor"))
 	m.width = 200
 
-	assert.Equal(t, m.keys.BrowseHints(), m.hintBindings())
+	assert.Equal(t, hintText(m.keys.ListHints(false, false, true, false)), hintText(m.hintBindings()))
 
+	// Applying is not offered while rows are still streaming in.
 	m.phase = phaseScanning
-	assert.Equal(t, m.keys.ScanHints(), m.hintBindings())
+	assert.Equal(t, []string{"space tick", "←→ version", "enter details", "? help"}, hintText(m.hintBindings()))
 
 	m.phase = phaseApplying
 	assert.Equal(t, m.keys.ApplyHints(), m.hintBindings())
@@ -1008,8 +1137,17 @@ func TestHintFooterIsContextualPerPhase(t *testing.T) {
 	v := plainText(m.View())
 	assert.Contains(t, v, "y yes")
 	assert.Contains(t, v, "n no")
-	assert.NotContains(t, v, "space/enter toggle")
-	assert.NotContains(t, v, "A apply selected")
+	assert.NotContains(t, v, "space tick")
+	assert.NotContains(t, v, "a apply")
+
+	// The review sheet names its own three keys.
+	m.phase = phaseBrowsing
+	m = feed(t, m, keyMsg(" "), keyMsg("a"))
+	require.Equal(t, phaseReview, m.phase)
+	assert.Equal(t, []string{"space untick", "enter write", "esc back"}, hintText(m.hintBindings()))
+
+	// And an empty list offers what still works on it.
+	assert.Equal(t, []string{"? help", "q quit"}, hintText(newTestModel().hintBindings()))
 }
 
 // issueEvent is a scanner failure for one file.
@@ -1030,7 +1168,7 @@ func TestIssuesViewListsEveryIssue(t *testing.T) {
 	m.width, m.height = 100, 30
 	require.Len(t, m.scanErrs, 3)
 
-	assert.Contains(t, plainText(m.statusLine()), "3 issue(s)")
+	assert.Contains(t, footerText(m), "3 issues (i)")
 
 	m = feed(t, m, keyMsg("i"))
 	require.True(t, m.showIssues)
@@ -1070,20 +1208,21 @@ func TestIssuesViewTogglesAndSwapsTheFooter(t *testing.T) {
 	m = feed(t, m, updateEvent("a/compose.yml", "caddy", "2.7", "2.8", "minor"), issueEvent("a", "broken yaml"))
 	m.width, m.height = 200, 24
 
-	assert.Equal(t, m.keys.BrowseHints(), m.hintBindings())
+	list := hintText(m.keys.ListHints(false, false, true, true))
+	assert.Equal(t, list, hintText(m.hintBindings()))
 
 	m = feed(t, m, keyMsg("i"))
 	require.True(t, m.showIssues)
-	assert.Equal(t, m.keys.IssueHints(), m.hintBindings())
+	assert.Equal(t, []string{"↑↓ move", "esc back", "q quit"}, hintText(m.hintBindings()))
 	v := plainText(m.View())
-	assert.Contains(t, v, "esc back to list", "the way out must be on screen")
-	assert.NotContains(t, v, "A apply selected", "list keys the pane ignores must not be advertised")
+	assert.Contains(t, v, "esc back", "the way out must be on screen")
+	assert.NotContains(t, v, "a apply", "list keys the pane ignores must not be advertised")
 
 	// esc goes back rather than quitting, and the list is where it was.
 	m = feed(t, m, tea.KeyMsg{Type: tea.KeyEsc})
 	assert.False(t, m.showIssues)
 	assert.NotEqual(t, phaseDone, m.phase)
-	assert.Equal(t, m.keys.BrowseHints(), m.hintBindings())
+	assert.Equal(t, list, hintText(m.hintBindings()))
 	assert.Contains(t, plainText(m.View()), "caddy")
 
 	// `i` toggles it closed too.
@@ -1263,8 +1402,8 @@ func moveToRow(t *testing.T, m Model) Model {
 	return m
 }
 
-// pinModel parks the cursor on a row and gives the sidebar room to render, so a
-// test can tab across to it the way a user would.
+// sidebarModel parks the cursor on a row and gives the sidebar room to render,
+// so a test can open the detail column the way a user would.
 func sidebarModel(t *testing.T) (Model, *capRecorder) {
 	t.Helper()
 	m, rec := pinModel(t)
@@ -1272,54 +1411,54 @@ func sidebarModel(t *testing.T) (Model, *capRecorder) {
 	return m, rec
 }
 
-func TestTabMovesFocusToTheSidebarAndBack(t *testing.T) {
+func TestEnterMovesFocusToTheSidebarAndEscBack(t *testing.T) {
 	t.Parallel()
 
 	m, _ := sidebarModel(t)
 	require.Equal(t, focusList, m.focus)
 
-	m = feed(t, m, keyMsg("tab"))
-	assert.Equal(t, focusSide, m.focus, "tab on a row hands the keyboard to the sidebar")
+	m = feed(t, m, keyMsg("enter"))
+	assert.Equal(t, focusSide, m.focus, "enter on a row hands the keyboard to the sidebar")
 
-	m = feed(t, m, keyMsg("tab"))
-	assert.Equal(t, focusList, m.focus, "tab again gives it back")
+	m = feed(t, m, keyMsg("enter"))
+	assert.Equal(t, focusSide, m.focus, "enter inside the column does nothing")
+
+	m = feed(t, m, keyMsg("esc"))
+	assert.Equal(t, focusList, m.focus, "esc gives it back")
 }
 
-// A header describes no image, so there is nothing beside it to focus. tab goes
-// up to the bar instead, which acts on the whole list and is just as meaningful
-// standing on a directory as on a row.
-func TestTabOnAHeaderGoesToTheBar(t *testing.T) {
+// A header describes no image, so there is nothing beside it to focus: enter
+// folds the file and the keyboard stays on the list.
+func TestEnterOnAHeaderKeepsTheListFocus(t *testing.T) {
 	t.Parallel()
 
 	m, _ := sidebarModel(t)
 	m.cursor = 0
 	require.Nil(t, m.currentRow(), "this test needs the cursor on a header")
 
-	m = feed(t, m, keyMsg("tab"))
-	assert.Equal(t, focusBar, m.focus)
-	assert.Equal(t, 0, m.barStop)
+	m = feed(t, m, keyMsg("enter"))
+	assert.Equal(t, focusList, m.focus)
+	assert.Equal(t, 0, m.cursor)
+	assert.True(t, m.collapsed[m.cursorGroup()])
 }
 
 // A terminal with no room for the sidebar in any layout has none to focus, and
-// the keyboard must not land somewhere the user cannot see. The bar is drawn at
-// any width, so tab still has somewhere to go — which is the point of putting
-// the list-wide controls there rather than in a column that can vanish.
-func TestTabGoesToTheBarWhenTheSidebarIsTooNarrowToDraw(t *testing.T) {
+// the keyboard must not land somewhere the user cannot see.
+func TestEnterStaysOnTheListWhenTheSidebarIsTooNarrowToDraw(t *testing.T) {
 	t.Parallel()
 
 	m, _ := sidebarModel(t)
 	m.width = sidebarMinStacked - 1
 	require.Equal(t, sidebarNowhere, m.sidebarPlacement())
 
-	m = feed(t, m, keyMsg("tab"))
-	assert.Equal(t, focusBar, m.focus)
-	assert.NotEqual(t, focusSide, m.focus)
+	m = feed(t, m, keyMsg("enter"))
+	assert.Equal(t, focusList, m.focus)
 }
 
 // Between the two widths the sidebar moves under the list rather than away. The
 // cap and the per-image target have no keys of their own, so a layout that
 // dropped it would take the settings with it.
-func TestTabReachesTheStackedSidebar(t *testing.T) {
+func TestEnterReachesTheStackedSidebar(t *testing.T) {
 	t.Parallel()
 
 	m, _ := sidebarModel(t)
@@ -1327,7 +1466,7 @@ func TestTabReachesTheStackedSidebar(t *testing.T) {
 	require.Equal(t, sidebarStacked, m.sidebarPlacement())
 	require.Zero(t, sidebarWidth(m.width), "no room for a second column at this width")
 
-	m = feed(t, m, keyMsg("tab"))
+	m = feed(t, m, keyMsg("enter"))
 	assert.Equal(t, focusSide, m.focus)
 }
 
@@ -1338,7 +1477,7 @@ func TestSidebarSkipsTheScopeFieldUntilACapExists(t *testing.T) {
 	t.Parallel()
 
 	m, _ := sidebarModel(t)
-	m = feed(t, m, keyMsg("tab"))
+	m = feed(t, m, keyMsg("enter"))
 	require.Equal(t, fieldTarget, m.sideField)
 
 	m = feed(t, m, keyMsg("j"))
@@ -1355,7 +1494,7 @@ func TestSidebarReachesTheScopeFieldOnceACapIsSet(t *testing.T) {
 	t.Parallel()
 
 	m, _ := sidebarModel(t)
-	m = feed(t, m, keyMsg("tab"), keyMsg("j"), keyMsg("+"))
+	m = feed(t, m, keyMsg("enter"), keyMsg("j"), keyMsg("l"))
 	require.NotEmpty(t, m.currentRow().Pin, "the cap should be set now")
 
 	m = feed(t, m, keyMsg("j"))
@@ -1366,10 +1505,10 @@ func TestSidebarTargetFieldRetargetsTheRow(t *testing.T) {
 	t.Parallel()
 
 	m, rec := sidebarModel(t)
-	m = feed(t, m, keyMsg("tab"))
+	m = feed(t, m, keyMsg("enter"))
 	before := m.currentRow().Update.LatestTag
 
-	m = feed(t, m, keyMsg("+"))
+	m = feed(t, m, keyMsg("l"))
 	assert.NotEqual(t, before, m.currentRow().Update.LatestTag, "→ on the target field picks another release")
 	assert.Empty(t, rec.writes, "changing the target alone writes nothing to disk")
 }
@@ -1381,22 +1520,22 @@ func TestSidebarCapFieldStepsThroughLevelsIndependentOfTheTarget(t *testing.T) {
 	t.Parallel()
 
 	m, rec := sidebarModel(t)
-	m = feed(t, m, keyMsg("tab"))
+	m = feed(t, m, keyMsg("enter"))
 	require.Equal(t, TargetMajor, m.currentRow().Target, "this test needs the target on major")
 
-	m = feed(t, m, keyMsg("j"), keyMsg("+"))
+	m = feed(t, m, keyMsg("j"), keyMsg("l"))
 	require.Len(t, rec.writes, 1)
 	assert.Equal(t, policy.LevelPatch, rec.writes[0].level, "first step off is patch, not the target's major")
 	assert.Equal(t, pinProject, rec.writes[0].scope, "a new cap goes to the narrower file")
 	assert.Equal(t, "library/traefik", rec.writes[0].image)
 	assert.Equal(t, StatusSuccess, m.statusKind)
 
-	m = feed(t, m, keyMsg("+"))
+	m = feed(t, m, keyMsg("l"))
 	assert.Equal(t, policy.LevelMinor, rec.writes[len(rec.writes)-1].level)
 
 	// Nothing in semver sits above major, so capping at it would say exactly what
 	// no cap says. The cycle wraps back to off instead of offering a no-op.
-	m = feed(t, m, keyMsg("+"))
+	m = feed(t, m, keyMsg("l"))
 	assert.Equal(t, policy.Level(""), rec.writes[len(rec.writes)-1].level)
 }
 
@@ -1419,15 +1558,15 @@ func TestCapOffersMajorOnlyToLiftAGlobalCap(t *testing.T) {
 }
 
 // A cap is a ceiling on the image, so it has to bind the selection too —
-// otherwise `A` would write exactly the release the user just forbade.
+// otherwise `a` would write exactly the release the user just forbade.
 func TestSettingACapPullsTheTargetDownToIt(t *testing.T) {
 	t.Parallel()
 
 	m, _ := sidebarModel(t)
-	m = feed(t, m, keyMsg("tab"))
+	m = feed(t, m, keyMsg("enter"))
 	require.Equal(t, TargetMajor, m.currentRow().Target)
 
-	m = feed(t, m, keyMsg("j"), keyMsg("+")) // cap -> patch
+	m = feed(t, m, keyMsg("j"), keyMsg("l")) // cap -> patch
 	assert.Equal(t, TargetPatch, m.currentRow().Target)
 	assert.Equal(t, "2.9.4", m.currentRow().Update.LatestTag)
 }
@@ -1436,12 +1575,12 @@ func TestSidebarScopeFieldMovesAnExistingCap(t *testing.T) {
 	t.Parallel()
 
 	m, rec := sidebarModel(t)
-	m = feed(t, m, keyMsg("tab"), keyMsg("j"), keyMsg("+")) // cap on, project
-	m = feed(t, m, keyMsg("j"))                             // onto the scope field
+	m = feed(t, m, keyMsg("enter"), keyMsg("j"), keyMsg("l")) // cap on, project
+	m = feed(t, m, keyMsg("j"))                               // onto the scope field
 	require.Equal(t, fieldScope, m.sideField)
 
 	rec.writes = nil
-	m = feed(t, m, keyMsg("+"))
+	m = feed(t, m, keyMsg("l"))
 
 	// Cleared where it was before being written where it is going, so the image
 	// is never capped in two files at once.
@@ -1457,12 +1596,12 @@ func TestSidebarCapCyclesBackToOff(t *testing.T) {
 	t.Parallel()
 
 	m, rec := sidebarModel(t)
-	m = feed(t, m, keyMsg("tab"), keyMsg("j"))
+	m = feed(t, m, keyMsg("enter"), keyMsg("j"))
 
-	m = feed(t, m, keyMsg("+"))
+	m = feed(t, m, keyMsg("l"))
 	require.NotEmpty(t, m.currentRow().Pin, "the row should now be capped")
 
-	m = feed(t, m, keyMsg("-"))
+	m = feed(t, m, keyMsg("h"))
 	assert.Empty(t, m.currentRow().Pin, "stepping back off the levels stops capping")
 	last := rec.writes[len(rec.writes)-1]
 	assert.Equal(t, policy.Level(""), last.level)
@@ -1474,53 +1613,57 @@ func TestSidebarCapWriteFailureIsAStatusError(t *testing.T) {
 	m, rec := sidebarModel(t)
 	rec.err = errors.New("permission denied writing .ccu.yaml")
 
-	m = feed(t, m, keyMsg("tab"), keyMsg("j"), keyMsg("+"))
+	m = feed(t, m, keyMsg("enter"), keyMsg("j"), keyMsg("l"))
 
 	assert.Equal(t, StatusError, m.statusKind)
-	assert.Contains(t, plainText(m.statusLine()), "permission denied writing .ccu.yaml")
+	assert.Contains(t, footerText(m), "permission denied writing .ccu.yaml")
 	assert.Empty(t, m.currentRow().Pin, "a failed write must not leave the row looking capped")
 }
 
 // The detail column claims only the keys it needs. A key it does not claim has
-// to reach the list, or tabbing across would trap the user in a mode.
+// to reach the list, or opening the column would trap the user in a mode.
 func TestSidebarPassesUnclaimedKeysToTheList(t *testing.T) {
 	t.Parallel()
 
 	m, _ := sidebarModel(t)
-	m = feed(t, m, keyMsg("tab"))
+	m = feed(t, m, keyMsg("enter"))
 	require.Equal(t, focusSide, m.focus)
-	require.Empty(t, m.collapsed)
+	require.Equal(t, TargetMajor, m.target)
 
-	m = feed(t, m, keyMsg("C"))
-	assert.NotEmpty(t, m.collapsed, "collapse-all still reaches the list")
+	m = feed(t, m, keyMsg("s"))
+	assert.NotEqual(t, TargetMajor, m.target, "the strategy key still reaches the list")
 	assert.Equal(t, focusSide, m.focus, "and the keyboard stays in the column")
+
+	assert.True(t, feed(t, m, keyMsg("?")).showHelp, "help opens from the column too")
 }
 
-// space acts on whatever has the focus. In the column that is the field under
-// the cursor, so it steps that setting rather than selecting the row.
-func TestSpaceInTheColumnStepsTheFieldNotTheRow(t *testing.T) {
+// The column reads the arrows and esc, nothing else. space and enter in
+// particular must not fall through to the list: ticking the row from inside a
+// field would be a surprise.
+func TestSpaceAndEnterDoNothingInTheColumn(t *testing.T) {
 	t.Parallel()
 
-	m, _ := sidebarModel(t)
-	m = feed(t, m, keyMsg("tab"))
-	selected := m.currentRow().Selected
+	m, rec := sidebarModel(t)
+	m = feed(t, m, keyMsg("enter"))
 	before := m.currentRow().Update.LatestTag
 
-	m = feed(t, m, keyMsg(" "))
-	assert.Equal(t, selected, m.currentRow().Selected, "the row is not what has the focus")
-	assert.NotEqual(t, before, m.currentRow().Update.LatestTag, "the field is")
+	m = feed(t, m, keyMsg(" "), keyMsg("enter"))
+	assert.False(t, m.currentRow().Selected, "the row is not ticked from the column")
+	assert.Equal(t, before, m.currentRow().Update.LatestTag, "and the field is not stepped")
+	assert.Equal(t, focusSide, m.focus)
+	assert.Empty(t, rec.writes)
 }
 
 // The footer has to advertise the keys that actually work right now. While the
-// sidebar holds the keyboard, that is its own set and not the browsing one.
+// sidebar holds the keyboard, that is its own set and not the list's.
 func TestSidebarFocusSwapsTheFooterHints(t *testing.T) {
 	t.Parallel()
 
 	m, _ := sidebarModel(t)
-	assert.Equal(t, m.keys.BrowseHints(), m.hintBindings())
+	assert.Equal(t, hintText(m.keys.ListHints(false, false, true, false)), hintText(m.hintBindings()))
 
-	m = feed(t, m, keyMsg("tab"))
-	assert.Equal(t, m.keys.SideHints(), m.hintBindings())
+	m = feed(t, m, keyMsg("enter"))
+	assert.Equal(t, []string{"↑↓ field", "←→ change", "esc back"}, hintText(m.hintBindings()))
 }
 
 func TestSidebarRendersTheCurrentImage(t *testing.T) {
@@ -1530,7 +1673,7 @@ func TestSidebarRendersTheCurrentImage(t *testing.T) {
 	out := plainText(strings.Join(m.sidebarLines(sidebarWidth(m.width)-boxChrome, 20), "\n"))
 
 	assert.Contains(t, out, "library/traefik")
-	assert.Contains(t, out, "target")
+	assert.Contains(t, out, "versions")
 	assert.Contains(t, out, "cap")
 	assert.Contains(t, out, "off", "an uncapped image reads as cap off")
 	assert.NotContains(t, out, "save to", "the scope has nothing to answer until a cap exists")
@@ -1547,10 +1690,11 @@ func TestSidebarHintOnlyShowsWhileTheListHasFocus(t *testing.T) {
 	t.Parallel()
 
 	m, _ := sidebarModel(t)
-	assert.Contains(t, plainText(strings.Join(m.sidebarLines(40, 20), "\n")), "→ to change")
+	assert.Contains(t, plainText(strings.Join(m.sidebarLines(40, 20), "\n")), "enter edit · ←→ version")
 
-	m = feed(t, m, keyMsg("tab"))
-	assert.NotContains(t, plainText(strings.Join(m.sidebarLines(40, 20), "\n")), "→ to change")
+	m = feed(t, m, keyMsg("enter"))
+	assert.NotContains(t, plainText(strings.Join(m.sidebarLines(40, 20), "\n")), "enter edit · ←→ version")
+	assert.Contains(t, plainText(strings.Join(m.sidebarLines(40, 20), "\n")), "esc back · ←→ change")
 }
 
 func TestHelpDialogSwapsTheFooterHints(t *testing.T) {
@@ -1560,13 +1704,24 @@ func TestHelpDialogSwapsTheFooterHints(t *testing.T) {
 	m = feed(t, m, updateEvent("a/compose.yml", "caddy", "2.7", "2.8", "minor"))
 	m.width, m.height = 200, 30
 
-	assert.Equal(t, m.keys.BrowseHints(), m.hintBindings())
-	assert.Equal(t, m.keys.HelpHints(), feed(t, m, keyMsg("?")).hintBindings())
+	assert.Equal(t, hintText(m.keys.ListHints(false, false, true, false)), hintText(m.hintBindings()))
+	assert.Equal(t, []string{"? close", "esc back"}, hintText(feed(t, m, keyMsg("?")).hintBindings()))
 }
 
-// →/l on a row is the way into the detail column. It used to step to the next
-// row of the same file, which is what `j` already does — a key spent on nothing.
-func TestRightOpensTheDetailColumnOnARow(t *testing.T) {
+// enter on a row is the way into the detail column.
+func TestEnterOpensTheDetailColumnOnARow(t *testing.T) {
+	t.Parallel()
+
+	m, _ := sidebarModel(t)
+	require.NotNil(t, m.currentRow())
+
+	m = feed(t, m, keyMsg("enter"))
+	assert.Equal(t, focusSide, m.focus)
+}
+
+// →/l on a row change that row's version, one bump at a time, without leaving
+// the list.
+func TestRightChangesTheRowsVersion(t *testing.T) {
 	t.Parallel()
 
 	for _, k := range []string{"right", "l"} {
@@ -1575,16 +1730,21 @@ func TestRightOpensTheDetailColumnOnARow(t *testing.T) {
 
 			m, _ := sidebarModel(t)
 			require.NotNil(t, m.currentRow())
+			before := m.currentRow().Update.LatestTag
 
 			m = feed(t, m, keyMsg(k))
-			assert.Equal(t, focusSide, m.focus)
+			assert.Equal(t, focusList, m.focus, "the arrow stays on the list")
+			assert.NotEqual(t, before, m.currentRow().Update.LatestTag, "→ moves the row's version")
+
+			m = feed(t, m, keyMsg("left"))
+			assert.Equal(t, before, m.currentRow().Update.LatestTag, "← moves it back")
 		})
 	}
 }
 
 // ←/→ in the column step the options of the field under the cursor. A column of
 // settings is walked along, not folded, so the arrows are worth more here than a
-// second way out — which tab and esc already are.
+// second way out — which esc already is.
 func TestArrowsStepTheColumnsOptions(t *testing.T) {
 	t.Parallel()
 
@@ -1593,7 +1753,7 @@ func TestArrowsStepTheColumnsOptions(t *testing.T) {
 			t.Parallel()
 
 			m, _ := sidebarModel(t)
-			m = feed(t, m, keyMsg("tab"))
+			m = feed(t, m, keyMsg("enter"))
 			require.Equal(t, focusSide, m.focus)
 			before := m.currentRow().Update.LatestTag
 
@@ -1608,23 +1768,17 @@ func TestArrowsStepTheColumnsOptions(t *testing.T) {
 	}
 }
 
-// With the arrows spent on the options, tab and esc are the whole way out — and
-// both have to work, or a user who reaches for either is stuck in the column.
-func TestTabAndEscLeaveTheDetailColumn(t *testing.T) {
+// With the arrows spent on the options, esc is the way out of the column.
+func TestEscLeavesTheDetailColumn(t *testing.T) {
 	t.Parallel()
 
-	for _, k := range []string{"tab", "esc"} {
-		t.Run(k, func(t *testing.T) {
-			t.Parallel()
+	m, _ := sidebarModel(t)
+	m = feed(t, m, keyMsg("enter"))
+	require.Equal(t, focusSide, m.focus)
 
-			m, _ := sidebarModel(t)
-			m = feed(t, m, keyMsg("tab"))
-			require.Equal(t, focusSide, m.focus)
-
-			m = feed(t, m, keyMsg(k))
-			assert.Equal(t, focusList, m.focus)
-		})
-	}
+	m = feed(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+	assert.Equal(t, focusList, m.focus)
+	assert.NotEqual(t, phaseDone, m.phase, "esc goes back, it never quits")
 }
 
 // On a header the tree keys still walk the tree: there is no column to open
@@ -1635,7 +1789,7 @@ func TestRightStillExpandsOnAHeader(t *testing.T) {
 	m, _ := sidebarModel(t)
 	m.cursor = 0
 	require.Nil(t, m.currentRow())
-	m = feed(t, m, keyMsg("z")) // fold it first, so there is something to expand
+	m = feed(t, m, keyMsg("left")) // fold it first, so there is something to expand
 	require.NotEmpty(t, m.collapsed)
 
 	m = feed(t, m, keyMsg("right"))
@@ -1643,33 +1797,199 @@ func TestRightStillExpandsOnAHeader(t *testing.T) {
 	assert.False(t, m.collapsed[m.cursorGroup()], "→ on a header expands it")
 }
 
-// With no column to open, →/l falls back to walking the tree rather than
-// silently doing nothing.
-func TestRightWalksTheTreeWhenTheColumnIsTooNarrow(t *testing.T) {
+// With no column to open, enter on a row has nowhere to go, and →/l still
+// change the row's version rather than doing nothing.
+func TestRightChangesTheVersionWhenTheColumnIsTooNarrow(t *testing.T) {
 	t.Parallel()
 
 	m, _ := sidebarModel(t)
 	m.width = sidebarMinStacked - 1
 	require.Equal(t, sidebarNowhere, m.sidebarPlacement())
 	require.NotNil(t, m.currentRow())
+	before := m.currentRow().Update.LatestTag
+
+	m = feed(t, m, keyMsg("enter"))
+	assert.Equal(t, focusList, m.focus)
 
 	m = feed(t, m, keyMsg("right"))
 	assert.Equal(t, focusList, m.focus)
+	assert.NotEqual(t, before, m.currentRow().Update.LatestTag)
 }
 
-// The values in the column moved off the arrows and onto +/-, which is what
-// freed ←/h and →/l to mean the same thing in both panes.
-func TestColumnValuesStepWithPlusAndMinus(t *testing.T) {
+// footerText is the bottom chrome as the user reads it: the state, the issue
+// count and the key hints.
+func footerText(m Model) string { return plainText(strings.Join(m.footerLines(), "\n")) }
+
+// blockHeight counts the rows a rendered block occupies, trailing blank lines
+// aside.
+func (m Model) blockHeight(s string) int {
+	if s == "" {
+		return 0
+	}
+	return strings.Count(strings.TrimRight(s, "\n"), "\n") + 1
+}
+
+// A row is what every key acts on, so that is where the cursor starts — and
+// stays, on whichever row is first, while the scan is still sorting rows in
+// above it.
+func TestCursorStartsOnTheFirstRowWhileTheScanStreamsIn(t *testing.T) {
+	t.Parallel()
+
+	m := NewModel(scanner.Options{})
+	m.fetchNotes = nil
+	m = feed(t, m, tea.WindowSizeMsg{Width: 120, Height: 30},
+		updateEvent("b/compose.yml", "redis", "7.0", "7.2", "minor"))
+	require.NotNil(t, m.currentRow(), "not on the file header")
+	assert.Equal(t, "redis", m.currentRow().Update.ImageName)
+
+	// A file sorting above arrives: the first row is a different one now.
+	m = feed(t, m, updateEvent("a/compose.yml", "postgres", "15", "16", "major"))
+	assert.Equal(t, "postgres", m.currentRow().Update.ImageName)
+	assert.Equal(t, 1, m.cursor)
+	assert.Zero(t, m.offset, "and its header is on screen above it")
+
+	// Once the user has taken the cursor, it is theirs: it follows the row it
+	// is on, wherever new rows land.
+	m = feed(t, m, keyMsg("j"), keyMsg("j"))
+	require.Equal(t, "redis", m.currentRow().Update.ImageName)
+	m = feed(t, m, updateEvent("a/compose.yml", "caddy", "2.7", "2.8", "minor"))
+	assert.Equal(t, "redis", m.currentRow().Update.ImageName)
+
+	// Any key counts, not only movement: a tick must not be left behind either.
+	n := NewModel(scanner.Options{})
+	n.fetchNotes = nil
+	n = feed(t, n, updateEvent("b/compose.yml", "redis", "7.0", "7.2", "minor"), keyMsg(" "))
+	n = feed(t, n, updateEvent("a/compose.yml", "postgres", "15", "16", "major"))
+	assert.Equal(t, "redis", n.currentRow().Update.ImageName)
+	assert.True(t, n.currentRow().Selected)
+}
+
+// The list has no border of its own, so beside the panel it runs the full
+// height of the pane: its last line sits level with the panel's bottom border.
+func TestListUsesTheFullPaneHeightBesideThePanel(t *testing.T) {
+	t.Parallel()
+
+	m := newTestModel()
+	for i := 0; i < 40; i++ {
+		m = feed(t, m, updateEvent("a/compose.yml", fmt.Sprintf("img%02d", i), "1.0", "1.1", "minor"))
+	}
+	m = feed(t, m, tea.WindowSizeMsg{Width: 120, Height: 30})
+	require.Equal(t, sidebarBeside, m.sidebarPlacement())
+
+	assert.Equal(t, 30-topChrome-m.bottomHeight(), m.listHeight())
+	assert.Equal(t, m.listHeight(), m.fullPaneHeight())
+
+	lines := strings.Split(plainText(m.View()), "\n")
+	require.Len(t, lines, 30)
+	last := lines[topChrome+m.listHeight()-1]
+	assert.Contains(t, last, "img", "the last pane row holds a list line")
+	assert.Contains(t, last, "╰", "level with the panel's bottom border")
+	assert.Contains(t, lines[topChrome], "╭")
+
+	// And the cursor can reach every line of it.
+	m = feed(t, m, endKey())
+	assert.Equal(t, 30, frameHeight(m.View()))
+	assert.Contains(t, strings.Split(plainText(m.View()), "\n")[topChrome+m.listHeight()-1], "img39")
+}
+
+// When the footer is too narrow for every hint, the ones a user would try
+// unprompted go first; ticking, applying and help stay.
+func TestNarrowFooterKeepsTickApplyAndHelp(t *testing.T) {
+	t.Parallel()
+
+	m := newTestModel()
+	m = feed(t, m, updateEvent("a/compose.yml", "caddy", "2.7", "2.8", "minor"), issueEvent("a", "broken yaml"))
+	m = feed(t, m, tea.WindowSizeMsg{Width: 80, Height: 24})
+
+	footer := footerText(m)
+	assert.Contains(t, footer, "1 issue (i)")
+	assert.Contains(t, footer, "space tick")
+	assert.Contains(t, footer, "a apply  ? help")
+	assert.NotContains(t, footer, "i issues", "the count on the left already names the key")
+
+	// A long status message squeezes them further, and help is the last to go.
+	m.setStatus(StatusInfo, strings.Repeat("a long status message ", 6))
+	assert.Contains(t, footerText(m), "a apply  ? help")
+	m.width = 60
+	assert.Contains(t, footerText(m), "? help")
+}
+
+// tab walks the filter tabs and shift+tab walks them back, wrapping at both
+// ends. It never opens the detail column: that is enter.
+func TestTabWalksTheFilterTabs(t *testing.T) {
 	t.Parallel()
 
 	m, _ := sidebarModel(t)
-	m = feed(t, m, keyMsg("tab"))
+	tab, back := tea.KeyMsg{Type: tea.KeyTab}, tea.KeyMsg{Type: tea.KeyShiftTab}
+
+	want := []Filter{FilterMajor, FilterMinor, FilterPatch, FilterDigest, FilterAll}
+	for _, f := range want {
+		m = feed(t, m, tab)
+		assert.Equal(t, f, m.filter)
+		assert.Equal(t, focusList, m.focus, "tab is not the way into the details")
+	}
+
+	m = feed(t, m, back)
+	assert.Equal(t, FilterDigest, m.filter, "shift+tab wraps backwards from All")
+	m = feed(t, m, back)
+	assert.Equal(t, FilterPatch, m.filter)
+
+	// The digits still jump straight there.
+	m = feed(t, m, keyMsg("1"))
+	assert.Equal(t, FilterAll, m.filter)
+}
+
+// The header says how its two settings are reached: a digit in front of every
+// tab, the tab key beside them, and the strategy's key after its value.
+func TestHeaderNamesTheKeysForTabsAndStrategy(t *testing.T) {
+	t.Parallel()
+
+	m := newTestModel()
+	m = feed(t, m,
+		updateEvent("a/compose.yml", "caddy", "2.7", "2.8", "minor"),
+		updateEvent("a/compose.yml", "postgres", "15", "16", "major"),
+	)
+
+	for _, w := range []int{80, 120} {
+		m.width = w
+		lines := m.headerLines()
+		require.Len(t, lines, topChrome)
+		assert.True(t, strings.HasSuffix(plainText(lines[0]), "strategy: latest (s)"), plainText(lines[0]))
+		tabs := plainText(lines[1])
+		assert.Contains(t, tabs, "1 All 2   2 Major 1   3 Minor 1   4 Patch 0   5 Digest 0")
+		assert.True(t, strings.HasSuffix(tabs, "tab ⇥ switch"), tabs)
+		for _, l := range lines {
+			assert.LessOrEqual(t, lipgloss.Width(l), w)
+		}
+
+		// The marker sits under the active tab's label, not under its digit.
+		m = feed(t, m, tea.KeyMsg{Type: tea.KeyTab})
+		lines = m.headerLines()
+		from := strings.Index(plainText(lines[1]), "Major 1")
+		rule := []rune(plainText(lines[2]))
+		tabsRunes := []rune(plainText(lines[1])[:from])
+		assert.Equal(t, "━━━━━━━", string(rule[len(tabsRunes):len(tabsRunes)+7]))
+		assert.Equal(t, "─", string(rule[len(tabsRunes)-1]))
+		m = feed(t, m, keyMsg("1"))
+	}
+
+	// Too narrow for both: the tabs stay, the hint goes.
+	m.width = 60
+	assert.NotContains(t, plainText(m.headerLines()[1]), "switch")
+	assert.Contains(t, plainText(m.headerLines()[1]), "5 Digest 0")
+}
+
+// The detail column belongs to a row: when a key from inside it leaves the
+// cursor on a file header, the keyboard goes back to the list with it.
+func TestDetailFocusEndsWhenTheCursorLeavesTheRow(t *testing.T) {
+	t.Parallel()
+
+	m, _ := sidebarModel(t)
+	m = feed(t, m, keyMsg("enter"))
 	require.Equal(t, focusSide, m.focus)
-	before := m.currentRow().Update.LatestTag
 
-	m = feed(t, m, keyMsg("+"))
-	assert.NotEqual(t, before, m.currentRow().Update.LatestTag, "+ steps the value")
-
-	m = feed(t, m, keyMsg("-"))
-	assert.Equal(t, before, m.currentRow().Update.LatestTag, "- steps it back")
+	m = feed(t, m, homeKey())
+	require.Nil(t, m.currentRow())
+	assert.Equal(t, focusList, m.focus)
+	assert.Contains(t, footerText(m), "space tick all")
 }

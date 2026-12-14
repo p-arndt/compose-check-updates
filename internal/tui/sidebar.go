@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
@@ -60,20 +62,16 @@ func (m Model) stackedSidebarHeight() int {
 	return m.stackedSidebarFields() + 2
 }
 
-// stackedSidebarFields is the number of lines inside that panel: the image, its
-// target and its cap, plus the scope once there is a cap to put somewhere and the
-// versioning scheme on a row that could not be read.
+// stackedSidebarFields is the number of lines inside that panel: the image and
+// its candidates, the cap, and the versioning scheme on a row that could not be
+// read. The scope rides on the cap line, so it costs no line of its own.
 func (m Model) stackedSidebarFields() int {
-	r := m.currentRow()
-	if r == nil {
+	if m.currentRow() == nil {
 		return 1
 	}
 
 	n := 3
 	if m.fieldVisible(fieldVersioning) {
-		n++
-	}
-	if r.Pin != "" {
 		n++
 	}
 	return n
@@ -93,7 +91,7 @@ func sidebarWidth(total int) int {
 	if total < sidebarMinTotal {
 		return 0
 	}
-	return min(total/3, 38)
+	return min(max(total/3, 40), 60)
 }
 
 // sideField is one of the questions the sidebar asks. The order is the order
@@ -114,7 +112,7 @@ type focusArea int
 
 const (
 	focusList focusArea = iota
-	focusBar
+
 	focusSide
 )
 
@@ -141,71 +139,209 @@ var scopeChoices = []pinScope{pinProject, pinGlobal}
 var versioningChoices = []policy.Versioning{"", policy.VersioningSemver, policy.VersioningLoose}
 
 // sidebarLines renders the right column for the row under the cursor, within the
-// height it is given. Added in priority order, not top to bottom: dropping a
-// field hides a setting, dropping the path only repeats what the list shows.
+// height it is given. Read first, edit second: the image and its versions come
+// before the fields, and the notes and the key hint go last, so a short panel
+// drops those before it drops anything the user can change.
 func (m Model) sidebarLines(width, height int) []string {
 	r := m.currentRow()
 	if r == nil {
-		return []string{m.theme.dim().Render(fit("no image selected", width))}
+		return m.fileSummaryLines(width, height)
+	}
+	if m.sidebarPlacement() == sidebarStacked {
+		return m.stackedLines(r, width, height)
 	}
 
+	dim := m.theme.dim()
 	u := r.Update
 
-	// Everything here has to survive: the image, then what can be changed about it.
-	fields := []string{
-		m.theme.sideTitle(u.ImageName, width),
-		m.theme.sideValue("target", m.targetValue(r, width), m.focused(fieldTarget), width),
+	name := u.ImageName
+	if len(u.Services) > 0 {
+		name = strings.Join(u.Services, ", ")
+	}
+	file := "file   " + shortPath(u.FilePath)
+	if u.ComposePath != "" {
+		file += "  via Dockerfile"
+	}
+
+	title := m.theme.sideTitle(name, width)
+	image := dim.Render(fit("image  "+displayImage(u.ImageName)+":"+u.CurrentTag, width))
+	fileLine := dim.Render(fit(file, width))
+	versions := m.versionLines(r, width)
+	fields := m.fieldLines(r, width)
+
+	// Context gives way before the fields: first the versions block, then the
+	// file and image lines. The title and the editable fields stay.
+	limit := max(height, 1)
+	var out []string
+	for _, layout := range [][][]string{
+		{{title, image, fileLine, ""}, versions, {""}, fields},
+		{{title, image, fileLine, ""}, fields},
+		{{title, image}, fields},
+		{{title}, fields},
+	} {
+		out = out[:0]
+		for _, part := range layout {
+			out = append(out, part...)
+		}
+		if len(out) <= limit {
+			break
+		}
+	}
+
+	// The tail is optional, so it is offered whole, then reduced to the hint, then
+	// dropped, in that order, to fit what the panel has left.
+	var notes []string
+	if summary := m.notesSummary(r); summary != "" {
+		notes = append(notes, dim.Render(fit(summary, width)))
+	}
+	if link := m.sidebarLink(r); link != "" {
+		notes = append(notes, dim.Render(fitLink(link, width)))
+	}
+	hint := "enter edit · ←→ version"
+	if m.focus == focusSide {
+		hint = "esc back · ←→ change"
+	}
+	hintLine := dim.Render(fit(hint, width))
+
+	full := []string{""}
+	full = append(full, notes...)
+	if len(notes) > 0 {
+		full = append(full, "")
+	}
+	full = append(full, hintLine)
+
+	for _, tail := range [][]string{full, {"", hintLine}, nil} {
+		if len(out)+len(tail) <= limit {
+			return append(out, tail...)
+		}
+	}
+	return out[:min(len(out), limit)]
+}
+
+// sideCandidate is one level the row can move to, with the tag that level names.
+type sideCandidate struct {
+	level policy.Level
+	tag   string
+}
+
+// sideCandidates lists the release choices of a row, patch first. Empty for a
+// floating tag or a digest move, which have no ladder to choose on.
+func sideCandidates(r *Row) []sideCandidate {
+	var out []sideCandidate
+	for _, lv := range r.Update.AvailableTargets() {
+		out = append(out, sideCandidate{level: lv, tag: r.Update.TagForTarget(lv)})
+	}
+	return out
+}
+
+// versionLines is the versions block: every candidate on its own line, the one
+// the row writes now marked ◉. A row without a ladder gets the single delta it
+// has; a row that could not be read says why instead.
+func (m Model) versionLines(r *Row, width int) []string {
+	dim := m.theme.dim()
+	u := r.Update
+
+	if u.IsUnreadable() {
+		return []string{
+			lipgloss.NewStyle().Foreground(m.theme.Unreadable).Render(fit("✗ tags could not be read", width)),
+			dim.Render(fit("reason "+u.UnreadableMessage, width)),
+		}
+	}
+
+	cands := sideCandidates(r)
+	if len(cands) == 0 {
+		return []string{
+			dim.Render(fit("versions", width)),
+			fit("  "+m.theme.VersionDelta(u.CurrentTag, u.LatestTag, r.Level), width),
+		}
+	}
+
+	out := []string{dim.Render("versions")}
+	for _, c := range cands {
+		out = append(out, fit("  "+m.candidateLine(r, c), width))
+	}
+	return out
+}
+
+// candidateLine is one candidate: the choice marker, the level word in its
+// colour, then the tag. Only the chosen one is bold.
+func (m Model) candidateLine(r *Row, c sideCandidate) string {
+	chosen := !r.NoTarget && c.level == r.Level
+
+	glyph := m.theme.dim().Render("○")
+	if chosen {
+		glyph = m.theme.accent().Render("◉")
+	}
+	level := lipgloss.NewStyle().Foreground(m.theme.LevelColor(c.level)).Bold(chosen).Render(padRight(c.level.String(), 5))
+	return glyph + " " + level + "  " + m.theme.sideText(c.tag, chosen)
+}
+
+// fieldLines are the editable fields, in the order the focus steps through them.
+// The target only has a line while the sidebar holds the keyboard: from the list
+// it is already on show as the ◉ above.
+func (m Model) fieldLines(r *Row, width int) []string {
+	var out []string
+	if m.focus == focusSide && !r.NoTarget && len(sideCandidates(r)) > 0 {
+		level := lipgloss.NewStyle().Foreground(m.theme.LevelColor(r.Target)).Bold(true).Render(targetLabel(r.Target))
+		out = append(out, m.theme.sideValue("target", level, m.focused(fieldTarget), width))
 	}
 	if m.fieldVisible(fieldVersioning) {
 		// Above the cap, because on this row it is the only field that can change
 		// anything: an image ccu could not read has no target and no cap to reach.
-		fields = append(fields, m.theme.sideValue("versioning", m.versioningValue(r), m.focused(fieldVersioning), width))
+		out = append(out, m.theme.sideValue("versioning", m.versioningValue(r), m.focused(fieldVersioning), width))
 	}
-	fields = append(fields, m.theme.sideValue("cap", m.capValue(r), m.focused(fieldCap), width))
+	out = append(out, m.theme.sideValue("cap", m.capValue(r), m.focused(fieldCap), width))
 	if r.Pin != "" {
-		// The scope only exists once there is a cap to put somewhere.
-		fields = append(fields, m.theme.sideValue("save to", m.scopeValue(r, width), m.focused(fieldScope), width))
+		out = append(out, m.theme.sideValue("save to", m.scopeValue(r, width), m.focused(fieldScope), width))
 	}
-
-	if height <= len(fields) {
-		return fields[:max(height, 1)]
-	}
-
-	// Room to spare, so the context and the spacing go back in, path first: it is
-	// what tells two identically named services apart.
-	out := []string{fields[0]}
-	rest := fields[1:]
-
-	if height >= len(fields)+1 {
-		out = append(out, m.theme.dim().Render(fit(shortPath(u.FilePath)+" · now "+u.CurrentTag, width)))
-	}
-	if height >= len(fields)+2 {
-		out = append(out, "")
-	}
-	out = append(out, rest...)
-
-	// Last of the extras, and only when there is a line to spare: they change
-	// nothing about the run, they only say what this release changed and where
-	// to read it. The summary goes first — it names the key that shows the notes
-	// in place, which beats a link to copy out.
-	summary, link := m.notesSummary(r), m.sidebarLink(r)
-	if (summary != "" || link != "") && height >= len(out)+2 {
-		out = append(out, "")
-		if summary != "" {
-			out = append(out, m.theme.dim().Render(fit(summary, width)))
-		}
-		if link != "" && height >= len(out)+1 {
-			out = append(out, m.theme.dim().Render(fitLink(link, width)))
-		}
-	}
-
-	// Only while the list still holds the keyboard; once the sidebar has it, the
-	// footer names the same keys.
-	if m.focus == focusList && height >= len(out)+2 {
-		out = append(out, "", m.theme.dim().Render(fit("→ to change", width)))
-	}
-
 	return out
+}
+
+// stackedLines is the panel under the list, at most four lines: the image and
+// its current tag, the candidates on one line, the versioning scheme where it is
+// editable, and the cap with the scope it is remembered in.
+func (m Model) stackedLines(r *Row, width, height int) []string {
+	dim := m.theme.dim()
+	u := r.Update
+
+	name := u.ImageName
+	if len(u.Services) > 0 {
+		name = strings.Join(u.Services, ", ")
+	}
+	head := fit(m.theme.accent().Render(name)+dim.Render("  ·  "+displayImage(u.ImageName)+":"+u.CurrentTag), width)
+
+	var second string
+	switch {
+	case u.IsUnreadable():
+		second = lipgloss.NewStyle().Foreground(m.theme.Unreadable).Render("✗ " + u.UnreadableMessage)
+	case len(sideCandidates(r)) == 0:
+		second = m.theme.VersionDelta(u.CurrentTag, u.LatestTag, r.Level)
+	default:
+		var parts []string
+		for _, c := range sideCandidates(r) {
+			chosen := !r.NoTarget && c.level == r.Level
+			glyph := dim.Render("○")
+			if chosen {
+				glyph = m.theme.accent().Render("◉")
+			}
+			level := lipgloss.NewStyle().Foreground(m.theme.LevelColor(c.level)).Bold(chosen).Render(c.level.String())
+			parts = append(parts, glyph+" "+level+" "+m.theme.sideText(c.tag, chosen))
+		}
+		second = strings.Join(parts, "  ")
+	}
+
+	out := []string{head, fit(second, width)}
+	if m.fieldVisible(fieldVersioning) {
+		out = append(out, m.theme.sideValue("versioning", m.versioningValue(r), m.focused(fieldVersioning), width))
+	}
+
+	cap := m.theme.sideValue("cap", m.capValue(r), m.focused(fieldCap), width)
+	if r.Pin != "" {
+		cap += "  " + dim.Render("save to ") + m.scopeValue(r, width)
+	}
+	out = append(out, fit(cap, width))
+
+	return out[:min(len(out), max(height, 1))]
 }
 
 // notesLink is where the user can read what this release changed: the release
@@ -268,30 +404,6 @@ func (m Model) versioningValue(r *Row) string {
 	return m.theme.sideText(string(name), focused)
 }
 
-// targetValue is the release this row would move to, named by its level as well
-// as its tag: the level is the thing being chosen, the tag only the consequence.
-func (m Model) targetValue(r *Row, width int) string {
-	focused := m.focused(fieldTarget)
-	if r.NoTarget || len(r.Update.AvailableTargets()) == 0 {
-		return m.theme.sideText("—", focused)
-	}
-	// The same badge the row carries in the list, so field and row read as one.
-	value := m.theme.BadgeTight(policy.Level(targetLabel(r.Target))) + " " + m.theme.sideText(r.Update.LatestTag, focused)
-
-	// How long the release has been out, dimmed: it is context for the choice,
-	// not part of it. Dropped rather than truncated when the column is too
-	// narrow, the same way the scope path is — a cut line eats the chevron.
-	age := r.Update.Age()
-	if age == "" {
-		return value
-	}
-	const chrome = 8 + 4 // what sideValue puts around the value
-	if lipgloss.Width(value)+lipgloss.Width("  "+age)+chrome > width {
-		return value
-	}
-	return value + m.theme.dim().Render("  "+age)
-}
-
 // capValue is the ceiling this image may never move past, phrased as a rule
 // rather than as a version number.
 func (m Model) capValue(r *Row) string {
@@ -346,6 +458,83 @@ func scopeLabel(s pinScope) string {
 	return "project"
 }
 
+// fileSummaryLines is the panel for a file header: what the file holds, by
+// level, and what the keys do to the whole of it. A header has no image to
+// describe, but it is where the cursor starts, so the panel must not open on
+// an apology.
+func (m Model) fileSummaryLines(width, height int) []string {
+	dim := m.theme.dim()
+	n := m.cursorNode()
+	if n < 0 {
+		return []string{dim.Render(fit("no image selected", width))}
+	}
+	g := m.groupInfo(n, false)
+
+	counts := groupCountText(g.Shown, g.Total)
+	if g.Selected > 0 {
+		counts += fmt.Sprintf(" · %d ticked", g.Selected)
+	}
+	// The stacked panel gives a header one line: the file and its counts.
+	if m.sidebarPlacement() == sidebarStacked || height < 3 {
+		return []string{fit(m.theme.accent().Render(g.Label)+dim.Render("  ·  "+counts), width)}
+	}
+
+	out := []string{m.theme.sideTitle(g.Label, width), dim.Render(fit(counts, width)), ""}
+
+	// One line per level the file has updates at, in the order of the tabs. Rows
+	// the filter hides are counted too: the summary is about the file.
+	byLevel := make(map[policy.Level]int)
+	var order []policy.Level
+	for _, r := range m.rows {
+		if m.fileNode(r.FilePath()) != n || !m.rowEligible(r) {
+			continue
+		}
+		l := policy.Level(strings.ToLower(strings.TrimSpace(r.Level.String())))
+		if byLevel[l] == 0 {
+			order = append(order, l)
+		}
+		byLevel[l]++
+	}
+	slices.SortStableFunc(order, func(a, b policy.Level) int { return levelRank(a) - levelRank(b) })
+	for _, l := range order {
+		word := lipgloss.NewStyle().Foreground(m.theme.LevelColor(l)).Render(padRight(string(l), 10))
+		out = append(out, fit("  "+word+dim.Render(fmt.Sprintf("%3d", byLevel[l])), width))
+	}
+
+	// Only while the list has the keyboard: a phase that reads y/n must not have
+	// the panel advertising keys it throws away.
+	if m.phase == phaseBrowsing || m.phase == phaseScanning {
+		hint := "space tick all · enter fold"
+		if g.Collapsed {
+			hint = "space tick all · enter unfold"
+		}
+		out = append(out, "", dim.Render(fit(hint, width)))
+	}
+	if len(out) > height {
+		out = out[:max(height, 1)]
+	}
+	return out
+}
+
+// levelRank orders levels the way the filter tabs do, the loudest first, with
+// everything that is not a version bump after them.
+func levelRank(l policy.Level) int {
+	switch l {
+	case policy.LevelMajor:
+		return 0
+	case policy.LevelMinor:
+		return 1
+	case policy.LevelPatch:
+		return 2
+	case policy.LevelDigest:
+		return 3
+	case policy.LevelPin:
+		return 4
+	default:
+		return 5
+	}
+}
+
 // shortPath trims a compose file path to its last two segments — the directory
 // and the file name are what identify a stack.
 func shortPath(p string) string {
@@ -362,16 +551,18 @@ func (m Model) joinColumns(left, right []string, leftInner, height int) string {
 	inner := max(height-2, 1)
 	rightInner := max(sidebarWidth(m.width)-boxChrome, 1)
 
-	lb := m.theme.Box(left, leftInner, inner, m.focus == focusList)
 	rb := m.theme.Box(right, rightInner, inner, m.focus == focusSide)
 
+	// The list is not framed: it is the screen. It starts level with the panel's
+	// top border, so the first file's rule and the border read as one line and
+	// the list sits one blank row below the header, as it does without a panel.
 	out := make([]string, 0, height)
-	for i := range lb {
-		r := ""
-		if i < len(rb) {
-			r = rb[i]
+	for i := range rb {
+		l := ""
+		if i < len(left) {
+			l = left[i]
 		}
-		out = append(out, lb[i]+" "+r)
+		out = append(out, " "+padDisplay(fit(l, leftInner), leftInner)+strings.Repeat(" ", sidebarGutter)+rb[i])
 	}
 	for len(out) < height {
 		out = append(out, "")
