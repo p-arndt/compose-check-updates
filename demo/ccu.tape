@@ -44,29 +44,35 @@ Wait+Screen /update\(s\) found in/
 Sleep 4500ms
 
 # ---- the row you would not have taken blindly ----
-# `pgdn` clamps to the last row, which is traefik — a deterministic anchor,
+# `down 30` clamps to the last row, which is traefik — a deterministic anchor,
 # unlike the cursor's resting place after a concurrent scan. traefik is the
 # story: on v2.9.3 with a v3 out, the default offer is a major bump.
-PageDown
-Sleep 1500ms
-Right
-Wait+Screen /target/
+Down 30
 Sleep 2500ms
 
-# `-` steps the target back one level: major v3.2.0 -> the newest 2.11.x instead.
+# ← steps the row back one level: major v3.2.0 -> the newest 2.11.x instead.
 # Nothing about the row changes except which release it will write.
-Type "-"
+Left
 Wait+Screen /v2.11.4/
 Sleep 4000ms
-Left
-Sleep 1500ms
 
-# ---- take the rest as offered, then write ----
-# The bar counts what is selected, so `[ apply 9 ]` is the confirmation that
-# ctrl+a caught every row before A writes anything.
-Ctrl+A
+# ---- take the rest as offered, then review and write ----
+# space on a file header ticks the whole file; the four headers sit 3, 3 and 4
+# entries apart (data 2, media 2, monitoring 3, proxy 2 updates).
+Up 30
+Space
+Down 3
+Space
+Down 3
+Space
+Down 4
+Space
+Wait+Screen /ticked 2 updates in proxy/
 Sleep 2200ms
-Type "A"
+Type "a"
+Wait+Screen /review/
+Sleep 4500ms
+Enter
 Wait+Screen /docker compose up -d/
 Sleep 4000ms
 
@@ -74,6 +80,10 @@ Sleep 4000ms
 # ccu asks, it never restarts anything by itself.
 Type "n"
 Sleep 1800ms
+
+# n returns to the list rather than quitting, so more updates can follow; q leaves.
+Type "q"
+Sleep 800ms
 
 # ---- and it is on disk ----
 Hide

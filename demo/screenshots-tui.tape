@@ -24,21 +24,29 @@ Type "source $DEMO_SETUP" Enter
 Type "clear" Enter
 Show
 
-# Everything selected, so the hero shot shows the bar counting what A would write.
+# Everything ticked, so the hero shot shows every file and what `a` would write.
+# space on a file header ticks the whole file; the four headers sit 3, 3 and 4
+# entries apart (data 2, media 2, monitoring 3, proxy 2 updates).
 Type "ccu" Enter
 Wait+Screen /update\(s\) found in/
 Sleep 1000ms
-Ctrl+A
-Wait+Screen /apply 9/
+Up 30
+Space
+Down 3
+Space
+Down 3
+Space
+Down 4
+Space
+Wait+Screen /ticked 2 updates in proxy/
 Sleep 800ms
 Screenshot assets/tui.png
 
-# traefik is the last row; stepping its target back is the choice the TUI exists for.
-PageDown
+# traefik is the last row (down 30 clamps there); ← steps it from the major to the newest 2.11.x,
+# the choice the TUI exists for, and the details panel lists every candidate.
+Down 30
 Sleep 800ms
-Right
-Wait+Screen /target/
-Type "-"
+Left
 Wait+Screen /v2.11.4/
 Sleep 1200ms
 Screenshot assets/tui-details.png
