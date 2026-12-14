@@ -75,7 +75,7 @@ func (m *Model) cycleRowTarget(delta int) {
 
 	key := rowKey(*r)
 	m.retarget(r, Target(avail[i]))
-	m.setStatus(StatusInfo, fmt.Sprintf("%s → %s (%s)", r.Update.ImageName, r.Update.LatestTag, targetLabel(r.Target)))
+	m.setStatus(StatusInfo, fmt.Sprintf("%s → %s (%s)", displayImage(r.Update.ImageName), r.Update.LatestTag, targetLabel(r.Target)))
 	m.rebuild(key)
 	m.syncScroll()
 }
